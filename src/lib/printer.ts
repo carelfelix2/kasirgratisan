@@ -92,8 +92,7 @@ export const getESCPOSData = ({
   lines.push(`No: ${transaction.receiptNumber}\n`);
   lines.push(`${format(new Date(transaction.date), 'dd/MM/yyyy HH:mm')}\n`);
   if (cashierName) lines.push(`Kasir: ${cashierName}\n`);
-  if (transaction.customerName) lines.push(`Pelanggan: ${transaction.customerName}\n`);
-  if (transaction.tableNumber) lines.push(`Meja: ${transaction.tableNumber}\n`);
+  if (transaction.customerName && transaction.customerName !== 'Walk-in Customer') lines.push(`Pelanggan: ${transaction.customerName}\n`);
   if (transaction.remarks) lines.push(`Catatan: ${transaction.remarks}\n`);
   lines.push('--------------------------------\n');
   

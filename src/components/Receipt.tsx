@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { format } from 'date-fns';
 import { id } from 'date-fns/locale';
 import html2canvas from 'html2canvas';
-import { Download, Share2, Printer, X } from 'lucide-react';
+import { Download, Share2, Printer, MessageCircle, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { toast } from 'sonner';
@@ -81,6 +81,31 @@ export default function Receipt({ open, onClose, transaction, items, storeSettin
     }
   };
 
+  const handleWhatsApp = () => {
+    const itemLines = items.map(item =>
+      `• ${item.productName} x${item.quantity} — Rp ${(item.price * item.quantity).toLocaleString('id-ID')}`
+    ).join('\n');
+
+    const text = encodeURIComponent(
+      `🏪 *${storeSettings?.storeName || 'Toko'}*\n` +
+      `📋 No: ${transaction.receiptNumber}\n` +
+      `📅 ${format(new Date(transaction.date), 'dd MMM yyyy HH:mm', { locale: id })}\n` +
+      `${transaction.customerName ? `👤 ${transaction.customerName}\n` : ''}` +
+      `\n${itemLines}\n\n` +
+      `💰 *Total: Rp ${transaction.total.toLocaleString('id-ID')}*\n` +
+      `💳 ${paymentMethodName}\n` +
+      `${storeSettings?.receiptFooter ? `\n_${storeSettings.receiptFooter}_` : ''}`
+    );
+
+    // Try WhatsApp deep link first, fallback to web
+    const waUrl = `whatsapp://send?text=${text}`;
+    const webUrl = `https://wa.me/?text=${text}`;
+
+    // Use web URL as primary (works on both mobile and desktop)
+    window.open(webUrl, '_blank');
+    toast.success('Membuka WhatsApp...');
+  };
+
   const handleBluetoothPrint = async () => {
     const printData = { transaction, items, storeSettings, paymentMethodName, cashierName };
 
@@ -157,14 +182,9 @@ export default function Receipt({ open, onClose, transaction, items, storeSettin
               <span>Kasir: {cashierName}</span>
             </div>
           )}
-          {transaction.customerName && (
+          {transaction.customerName && transaction.customerName !== 'Walk-in Customer' && (
             <div className="flex justify-between text-[10px]">
               <span>Pelanggan: {transaction.customerName}</span>
-            </div>
-          )}
-          {transaction.tableNumber && (
-            <div className="flex justify-between text-[10px]">
-              <span>Meja: {transaction.tableNumber}</span>
             </div>
           )}
           {transaction.remarks && (
@@ -230,7 +250,7 @@ export default function Receipt({ open, onClose, transaction, items, storeSettin
         </div>
 
         {/* Action buttons */}
-        <div className="grid grid-cols-3 gap-2 mt-3">
+        <div className="grid grid-cols-4 gap-2 mt-3">
           <Button variant="outline" className="flex flex-col items-center gap-1 h-auto py-3" onClick={handleDownload} disabled={generating}>
             <Download className="w-5 h-5" />
             <span className="text-[10px]">Unduh</span>
@@ -238,6 +258,10 @@ export default function Receipt({ open, onClose, transaction, items, storeSettin
           <Button variant="outline" className="flex flex-col items-center gap-1 h-auto py-3" onClick={handleShare} disabled={generating}>
             <Share2 className="w-5 h-5" />
             <span className="text-[10px]">Bagikan</span>
+          </Button>
+          <Button variant="outline" className="flex flex-col items-center gap-1 h-auto py-3" onClick={handleWhatsApp} disabled={generating}>
+            <MessageCircle className="w-5 h-5 text-green-600" />
+            <span className="text-[10px]">WhatsApp</span>
           </Button>
           <Button variant="outline" className="flex flex-col items-center gap-1 h-auto py-3" onClick={handleBluetoothPrint} disabled={generating}>
             <Printer className="w-5 h-5" />

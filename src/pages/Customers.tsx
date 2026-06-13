@@ -1,12 +1,13 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, type Customer } from '@/lib/db';
 import { useState } from 'react';
-import { Users as UsersIcon, Plus, Edit2, Trash2, Phone, MapPin, Mail, Search, Eye, Receipt as ReceiptIcon, ShoppingBag } from 'lucide-react';
+import { Users as UsersIcon, Plus, Edit2, Trash2, Phone, MapPin, Mail, Search, Eye, Receipt as ReceiptIcon, ShoppingBag, UserCheck } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -14,7 +15,6 @@ import { format } from 'date-fns';
 import { id as localeId } from 'date-fns/locale';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { trackEvent } from '@/lib/analytics';
 import { useAuth } from '@/hooks/use-auth';
 import LockedPage from '@/components/LockedPage';
 
@@ -33,6 +33,7 @@ export default function CustomersPage() {
   const [email, setEmail] = useState('');
   const [address, setAddress] = useState('');
   const [notes, setNotes] = useState('');
+  const [customerType, setCustomerType] = useState<'walk-in' | 'retail' | 'reseller' | 'wholesale'>('retail');
 
   const customers = useLiveQuery(() => db.customers.where('isDeleted').equals(0).toArray());
 
@@ -61,13 +62,13 @@ export default function CustomersPage() {
 
   const openAdd = () => {
     setEditCustomer(null);
-    setName(''); setPhone(''); setEmail(''); setAddress(''); setNotes('');
+    setName(''); setPhone(''); setEmail(''); setAddress(''); setNotes(''); setCustomerType('retail');
     setDialogOpen(true);
   };
 
   const openEdit = (c: Customer) => {
     setEditCustomer(c);
-    setName(c.name); setPhone(c.phone); setEmail(c.email); setAddress(c.address); setNotes(c.notes);
+    setName(c.name); setPhone(c.phone); setEmail(c.email); setAddress(c.address); setNotes(c.notes); setCustomerType(c.customerType || 'retail');
     setDialogOpen(true);
   };
 
@@ -79,13 +80,13 @@ export default function CustomersPage() {
       email: email.trim(),
       address: address.trim(),
       notes: notes.trim(),
+      customerType,
     };
     if (editCustomer?.id) {
       await db.customers.update(editCustomer.id, data);
       toast.success('Pelanggan diperbarui');
     } else {
       await db.customers.add({ ...data, createdAt: new Date(), isDeleted: 0, deletedAt: null });
-      trackEvent('create_customer');
       toast.success('Pelanggan ditambahkan');
     }
     setDialogOpen(false);
@@ -133,7 +134,14 @@ export default function CustomersPage() {
               <CardContent className="p-3">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex-1 min-w-0">
-                    <h3 className="text-sm font-semibold">{c.name}</h3>
+                    <h3 className="text-sm font-semibold flex items-center gap-1.5">
+                      {c.name}
+                      {c.customerType && (
+                        <Badge variant="outline" className="text-[9px] h-4 px-1 font-normal">
+                          {c.customerType === 'walk-in' ? 'Walk-in' : c.customerType === 'retail' ? 'Eceran' : c.customerType === 'reseller' ? 'Reseller' : 'Grosir'}
+                        </Badge>
+                      )}
+                    </h3>
                     {c.phone && (
                       <p className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
                         <Phone className="w-3 h-3" /> {c.phone}
@@ -168,6 +176,20 @@ export default function CustomersPage() {
           <DialogHeader><DialogTitle>{editCustomer ? 'Edit' : 'Tambah'} Pelanggan</DialogTitle></DialogHeader>
           <div className="space-y-4 mt-2">
             <div className="space-y-1.5"><Label>Nama Pelanggan *</Label><Input value={name} onChange={e => setName(e.target.value)} placeholder="Contoh: Budi Santoso" className="h-11" /></div>
+            <div className="space-y-1.5">
+              <Label>Tipe Pelanggan</Label>
+              <Select value={customerType} onValueChange={(v: 'walk-in' | 'retail' | 'reseller' | 'wholesale') => setCustomerType(v)}>
+                <SelectTrigger className="h-11">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="walk-in">Walk-in</SelectItem>
+                  <SelectItem value="retail">Eceran</SelectItem>
+                  <SelectItem value="reseller">Reseller</SelectItem>
+                  <SelectItem value="wholesale">Grosir</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
             <div className="space-y-1.5"><Label>Nomor HP</Label><Input value={phone} onChange={e => setPhone(e.target.value)} placeholder="08123456789" className="h-11" type="tel" /></div>
             <div className="space-y-1.5"><Label>Email</Label><Input value={email} onChange={e => setEmail(e.target.value)} placeholder="nama@email.com" className="h-11" type="email" /></div>
             <div className="space-y-1.5"><Label>Alamat</Label><Input value={address} onChange={e => setAddress(e.target.value)} placeholder="Alamat pelanggan" className="h-11" /></div>
@@ -264,7 +286,7 @@ export default function CustomersPage() {
                           <div className="flex items-center gap-2 min-w-0">
                             <Badge variant="secondary" className="text-[10px] shrink-0">{tx.receiptNumber}</Badge>
                             {tx.status === 'open' && (
-                              <Badge className="text-[9px] bg-warning/15 text-warning shrink-0">Open Bill</Badge>
+                              <Badge className="text-[9px] bg-warning/15 text-warning shrink-0">Pending</Badge>
                             )}
                           </div>
                           <span className="text-sm font-bold text-primary shrink-0">Rp {tx.total.toLocaleString('id-ID')}</span>

@@ -1,8 +1,9 @@
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, isStockManaged, type Product, type Category, type Transaction, type TransactionItemRecord } from '@/lib/db';
+import { db, isStockManaged, type Product, type Category, type Transaction, type TransactionItemRecord, type ProductUnit } from '@/lib/db';
+import { getProductUnits, getUnitPrice, getBestTierPrice, calculateEffectivePrice, formatQtyWithUnit } from '@/lib/wholesale';
 import { useState, useRef, useEffect } from 'react';
-import { Search, Plus, Minus, ShoppingCart, X, Percent, Tag, CreditCard, Banknote, Check, ScanBarcode, Package as PackageIcon, ClipboardList, Save, Pencil, User, Hash, Trash2, Barcode } from 'lucide-react';
-import Receipt from '@/components/Receipt';
+import { Search, Plus, Minus, ShoppingCart, X, Percent, Tag, CreditCard, Banknote, Check, ScanBarcode, Package as PackageIcon, ClipboardList, Save, Pencil, User, Trash2, Barcode, FileText } from 'lucide-react';
+import ReceiptDialog from '@/components/Receipt';
 import BarcodeScanner from '@/components/BarcodeScanner';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -17,7 +18,6 @@ import { toast } from 'sonner';
 import { format } from 'date-fns';
 import { id as localeId } from 'date-fns/locale';
 import { useAuth } from '@/hooks/use-auth';
-import { trackEvent } from '@/lib/analytics';
 import CustomerPicker from '@/components/CustomerPicker';
 import LockedPage from '@/components/LockedPage';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -25,6 +25,8 @@ import { useLocation, useNavigate } from 'react-router-dom';
 interface CartItem {
   product: Product;
   qty: number;
+  selectedUnit: string;       // unit name (e.g. "pcs", "dus", "renceng")
+  unitPrice: number;          // effective price per selected unit
   discountType: 'percentage' | 'nominal' | null;
   discountValue: number;
   notes?: string;
@@ -56,9 +58,8 @@ export default function Kasir() {
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [lastTransaction, setLastTransaction] = useState<Transaction | null>(null);
   const [lastTxItems, setLastTxItems] = useState<TransactionItemRecord[]>([]);
-  const [customerName, setCustomerName] = useState('');
+  const [customerName, setCustomerName] = useState('Walk-in Customer');
   const [customerId, setCustomerId] = useState<number | undefined>(undefined);
-  const [tableNumber, setTableNumber] = useState('');
   const [remarks, setRemarks] = useState('');
   const [scannerOpen, setScannerOpen] = useState(false);
   const [openBillsOpen, setOpenBillsOpen] = useState(false);
@@ -97,26 +98,43 @@ export default function Kasir() {
     setTxDiscountValue('');
     setPaymentMethodId('');
     setPaymentAmount('');
-    setCustomerName('');
+    setCustomerName('Walk-in Customer');
     setCustomerId(undefined);
-    setTableNumber('');
     setRemarks('');
     setIsQuickAdding(false);
   };
 
   // === Cart Operations ===
 
-  const addToCart = (product: Product) => {
+  const addToCart = async (product: Product, unitName?: string) => {
+    const effectiveUnit = unitName || product.unit;
+    const effectivePrice = await getUnitPrice(product.id!, effectiveUnit, product);
+
+    // Check tier pricing for customer type
+    const customer = customers?.find(c => c.id === customerId);
+    const tierResult = await getBestTierPrice(product.id!, 1, customer?.customerType);
+    const finalPrice = tierResult.price > 0 ? tierResult.price : effectivePrice;
+
     setCart(prev => {
-      const existing = prev.find(c => c.product.id === product.id);
+      const existing = prev.find(c => c.product.id === product.id && c.selectedUnit === effectiveUnit);
       if (existing) {
         if (isStockManaged(product) && existing.qty >= product.stock) {
           toast.error('Stok tidak cukup');
           return prev;
         }
-        return prev.map(c => c.product.id === product.id ? { ...c, qty: c.qty + 1 } : c);
+        return prev.map(c => c.product.id === product.id && c.selectedUnit === effectiveUnit
+          ? { ...c, qty: c.qty + 1 }
+          : c
+        );
       }
-      return [...prev, { product, qty: 1, discountType: null, discountValue: 0 }];
+      return [...prev, {
+        product,
+        qty: 1,
+        selectedUnit: effectiveUnit,
+        unitPrice: finalPrice,
+        discountType: null,
+        discountValue: 0,
+      }];
     });
   };
 
@@ -157,7 +175,7 @@ export default function Kasir() {
       if (raw <= 0) {
         return { ...c, discountType: null, discountValue: 0 };
       }
-      const base = c.product.price * c.qty;
+      const base = c.unitPrice * c.qty;
       const clamped = itemDiscountType === 'percentage'
         ? Math.min(100, raw)
         : Math.min(base, raw);
@@ -177,7 +195,7 @@ export default function Kasir() {
   };
 
   const getItemDiscountAmount = (item: CartItem) => {
-    const base = item.product.price * item.qty;
+    const base = item.unitPrice * item.qty;
     if (item.discountType === 'percentage') {
       const pct = Math.min(100, Math.max(0, item.discountValue));
       return base * pct / 100;
@@ -189,7 +207,7 @@ export default function Kasir() {
   };
 
   const getItemSubtotal = (item: CartItem) => {
-    const base = item.product.price * item.qty;
+    const base = item.unitPrice * item.qty;
     return Math.max(0, base - getItemDiscountAmount(item));
   };
 
@@ -203,7 +221,8 @@ export default function Kasir() {
   const paidAmount = Number(paymentAmount) || 0;
   const change = paidAmount - total;
   const totalItemDiscount = cart.reduce((sum, item) => sum + getItemDiscountAmount(item), 0);
-  const totalProfit = cart.reduce((sum, item) => sum + (item.product.price - item.product.hpp) * item.qty, 0) - totalItemDiscount - txDiscountAmount;
+  const totalProfit = cart.reduce((sum, item) => sum + (item.unitPrice - item.product.hpp) * item.qty, 0) - totalItemDiscount - txDiscountAmount;
+  const totalCogs = cart.reduce((sum, item) => sum + item.product.hpp * item.qty, 0);
 
   // === Open Bill Operations ===
 
@@ -224,7 +243,6 @@ export default function Kasir() {
         total,
         customerId,
         customerName: customerName.trim() || undefined,
-        tableNumber: tableNumber.trim() || undefined,
         remarks: remarks.trim() || undefined,
         date: now,
       });
@@ -232,9 +250,9 @@ export default function Kasir() {
       const itemRecords: TransactionItemRecord[] = cart.map(c => ({
         transactionId: editingTxId,
         productId: c.product.id!,
-        productName: c.product.name,
+        productName: `${c.product.name}${c.selectedUnit !== c.product.unit ? ` (${c.selectedUnit})` : ''}`,
         quantity: c.qty,
-        price: c.product.price,
+        price: c.unitPrice,
         hpp: c.product.hpp,
         discountType: c.discountType,
         discountValue: c.discountValue,
@@ -286,7 +304,6 @@ export default function Kasir() {
         status: 'open',
         customerId,
         customerName: customerName.trim() || undefined,
-        tableNumber: tableNumber.trim() || undefined,
         remarks: remarks.trim() || undefined,
         openedAt: now,
         createdBy: currentUser?.id,
@@ -297,9 +314,9 @@ export default function Kasir() {
       const itemRecords: TransactionItemRecord[] = cart.map(c => ({
         transactionId: txId as number,
         productId: c.product.id!,
-        productName: c.product.name,
+        productName: `${c.product.name}${c.selectedUnit !== c.product.unit ? ` (${c.selectedUnit})` : ''}`,
         quantity: c.qty,
-        price: c.product.price,
+        price: c.unitPrice,
         hpp: c.product.hpp,
         discountType: c.discountType,
         discountValue: c.discountValue,
@@ -332,6 +349,8 @@ export default function Kasir() {
       return {
         product,
         qty: item.quantity,
+        selectedUnit: product.unit,
+        unitPrice: item.price,
         discountType: item.discountType as 'percentage' | 'nominal' | null,
         discountValue: item.discountValue,
         notes: item.notes,
@@ -344,7 +363,6 @@ export default function Kasir() {
     setTxDiscountValue(tx.discountType ? String(tx.discountValue) : '');
     setCustomerName(tx.customerName || '');
     setCustomerId(tx.customerId);
-    setTableNumber(tx.tableNumber || '');
     setRemarks(tx.remarks || '');
     setOpenBillsOpen(false);
     setCartOpen(true);
@@ -405,7 +423,6 @@ export default function Kasir() {
         profit: totalProfit,
         customerId,
         customerName: customerName.trim() || undefined,
-        tableNumber: tableNumber.trim() || undefined,
         remarks: remarks.trim() || undefined,
         closedAt: new Date(),
       });
@@ -414,9 +431,9 @@ export default function Kasir() {
       const itemRecords: TransactionItemRecord[] = cart.map(c => ({
         transactionId: editingTxId,
         productId: c.product.id!,
-        productName: c.product.name,
+        productName: `${c.product.name}${c.selectedUnit !== c.product.unit ? ` (${c.selectedUnit})` : ''}`,
         quantity: c.qty,
-        price: c.product.price,
+        price: c.unitPrice,
         hpp: c.product.hpp,
         discountType: c.discountType,
         discountValue: c.discountValue,
@@ -449,7 +466,6 @@ export default function Kasir() {
 
       const updatedTx = await db.transactions.get(editingTxId);
       toast.success(`Transaksi berhasil! ${updatedTx?.receiptNumber}`);
-      trackEvent('create_transaction');
       setLastTransaction(updatedTx || null);
       setLastTxItems(itemRecords);
       setReceiptOpen(true);
@@ -471,7 +487,6 @@ export default function Kasir() {
         status: 'completed',
         customerId,
         customerName: customerName.trim() || undefined,
-        tableNumber: tableNumber.trim() || undefined,
         remarks: remarks.trim() || undefined,
         createdBy: currentUser?.id,
       };
@@ -481,9 +496,9 @@ export default function Kasir() {
       const itemRecords: TransactionItemRecord[] = cart.map(c => ({
         transactionId: txId as number,
         productId: c.product.id!,
-        productName: c.product.name,
+        productName: `${c.product.name}${c.selectedUnit !== c.product.unit ? ` (${c.selectedUnit})` : ''}`,
         quantity: c.qty,
-        price: c.product.price,
+        price: c.unitPrice,
         hpp: c.product.hpp,
         discountType: c.discountType,
         discountValue: c.discountValue,
@@ -499,7 +514,6 @@ export default function Kasir() {
       }
 
       toast.success(`Transaksi berhasil! ${receiptNumber}`);
-      trackEvent('create_transaction');
       setLastTransaction({ ...txData, id: txId as number });
       setLastTxItems(itemRecords);
       setReceiptOpen(true);
@@ -591,7 +605,7 @@ export default function Kasir() {
           onClick={() => setOpenBillsOpen(true)}
         >
           <ClipboardList className="w-4 h-4" />
-          Open Bill{openBillsCount > 0 && ` (${openBillsCount})`}
+          Pending Bill{openBillsCount > 0 && ` (${openBillsCount})`}
         </Button>
       </div>
 
@@ -646,31 +660,11 @@ export default function Kasir() {
         ) : (
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
             {filtered.map(p => (
-              <Card key={p.id} className="border-0 shadow-sm cursor-pointer hover:shadow-md transition-shadow active:scale-[0.98]" onClick={() => addToCart(p)}>
-                <CardContent className="p-0">
-                  <div className="w-full aspect-square bg-muted rounded-t-lg overflow-hidden flex items-center justify-center">
-                    {p.photo ? (
-                      <img src={p.photo} alt={p.name} className="w-full h-full object-cover" />
-                    ) : (
-                      <PackageIcon className="w-8 h-8 text-muted-foreground/30" />
-                    )}
-                  </div>
-                  <div className="p-2.5">
-                    <h3 className="text-xs font-semibold truncate">{p.name}</h3>
-                    <p className="text-sm font-bold text-primary mt-0.5">Rp {p.price.toLocaleString('id-ID')}</p>
-                    {p.description && (
-                      <p className="text-[10px] text-muted-foreground mt-0.5 truncate" title={p.description}>
-                        {p.description}
-                      </p>
-                    )}
-                    {isStockManaged(p) ? (
-                      <p className="text-[10px] text-muted-foreground mt-0.5">Stok: {p.stock} {p.unit}</p>
-                    ) : (
-                      <p className="text-[10px] text-primary mt-0.5">Selalu tersedia</p>
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
+              <ProductCard
+                key={p.id}
+                product={p}
+                onAdd={addToCart}
+              />
             ))}
           </div>
         )}
@@ -698,7 +692,7 @@ export default function Kasir() {
                   <div className="flex items-center gap-3">
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-semibold truncate">{item.product.name}</p>
-                      <p className="text-xs text-muted-foreground">Rp {item.product.price.toLocaleString('id-ID')} × {item.qty}</p>
+                      <p className="text-xs text-muted-foreground">Rp {item.unitPrice.toLocaleString('id-ID')}/{item.selectedUnit} × {item.qty}</p>
                       {item.discountType && getItemDiscountAmount(item) > 0 && (
                         <p className="text-[10px] text-destructive">
                           Diskon: {item.discountType === 'percentage' ? `${item.discountValue}%` : rp(item.discountValue)} (-{rp(getItemDiscountAmount(item))})
@@ -779,374 +773,664 @@ export default function Kasir() {
                         autoFocus
                         value={tempItemNotes}
                         onChange={e => setTempItemNotes(e.target.value)}
-                        placeholder="Contoh: less sugar..."
+                        placeholder="Contoh: catatan item..."
                         className="h-8 text-xs"
                         onKeyDown={e => {
-                          if (e.key === 'Enter') { updateItemNotes(item.product.id!, tempItemNotes); setEditingItemNotes(null); }
-                          if (e.key === 'Escape') setEditingItemNotes(null);
+                          if (e.key === 'Enter') {
+                            updateItemNotes(item.product.id!, tempItemNotes);
+                            setEditingItemNotes(null);
+                          }
+                          if (e.key === 'Escape') {
+                            setEditingItemNotes(null);
+                          }
+                        }}
+                        onBlur={() => {
+                          updateItemNotes(item.product.id!, tempItemNotes);
+                          setEditingItemNotes(null);
                         }}
                       />
-                      <Button size="sm" className="h-8 text-xs" onClick={() => { updateItemNotes(item.product.id!, tempItemNotes); setEditingItemNotes(null); }}>OK</Button>
+                      <Button variant="ghost" size="icon" className="h-8 w-8 shrink-0" onClick={() => setEditingItemNotes(null)}>
+                        <X className="w-3 h-3" />
+                      </Button>
                     </div>
                   )}
                 </div>
               ))}
             </div>
 
-            <div className="flex gap-2 px-4 mb-2">
-              <CustomerPicker
-                customers={customers ?? []}
-                value={customerName}
-                customerId={customerId}
-                onChange={(name, id) => { setCustomerName(name); setCustomerId(id); }}
-                className="flex-1 [&_input]:h-9 [&_input]:text-xs"
-              />
-              <div className="relative flex-[0.6]">
-                <Hash className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
-                <Input
-                  placeholder="Meja"
-                  value={tableNumber}
-                  onChange={e => setTableNumber(e.target.value)}
-                  className="pl-8 h-9 text-xs"
-                />
-              </div>
-            </div>
-
-            <div className="border-t pt-4 space-y-3 px-4 pb-4">
-              {txDiscountAmount > 0 ? (
-                <button
-                  onClick={() => { setTempDiscountType(txDiscountType!); setTempDiscountValue(txDiscountValue); setDiscountDialogOpen(true); }}
-                  className="flex items-center gap-1.5 text-xs text-destructive font-medium"
-                >
-                  <Tag className="w-3.5 h-3.5" />
-                  Diskon: {txDiscountType === 'percentage' ? `${txDiscountValue}%` : `Rp ${Number(txDiscountValue).toLocaleString('id-ID')}`}
-                  <span className="text-[10px] underline ml-1">Ubah</span>
-                </button>
-              ) : (
-                <button
-                  onClick={() => { setTempDiscountType('nominal'); setTempDiscountValue(''); setDiscountDialogOpen(true); }}
-                  className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-primary transition-colors"
-                >
-                  <Tag className="w-3.5 h-3.5" />
-                  <span>Tambah Diskon</span>
-                </button>
-              )}
-
+            {/* Cart Summary with Profit Estimate */}
+            <div className="shrink-0 border-t border-border p-4 space-y-2">
               <div className="flex justify-between text-sm">
                 <span className="text-muted-foreground">Subtotal</span>
-                <span className="font-medium">{rp(subtotal)}</span>
+                <span className="font-semibold">{rp(subtotal)}</span>
               </div>
-              {txDiscountAmount > 0 && (
-                <div className="flex justify-between text-sm text-destructive">
-                  <span>Diskon</span>
-                  <span>-{rp(txDiscountAmount)}</span>
+              {totalCogs > 0 && (
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">HPP</span>
+                  <span className="font-semibold text-muted-foreground">{rp(totalCogs)}</span>
                 </div>
               )}
-              <div className="flex justify-between text-lg font-bold">
+              {totalCogs > 0 && (
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Estimasi Laba</span>
+                  <span className="font-semibold text-green-600">{rp(totalProfit)}</span>
+                </div>
+              )}
+              {txDiscountType && (
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Diskon Transaksi</span>
+                  <span className="font-semibold text-destructive">-{rp(txDiscountAmount)}</span>
+                </div>
+              )}
+              <div className="flex justify-between text-base font-bold border-t border-border pt-2">
                 <span>Total</span>
                 <span className="text-primary">{rp(total)}</span>
               </div>
+            </div>
 
+            {/* Action Buttons */}
+            <div className="shrink-0 border-t border-border p-4 space-y-2">
               <div className="flex gap-2">
-                <Button
-                  variant="outline"
-                  className="flex-1 h-12 text-sm font-semibold"
-                  onClick={saveOpenBill}
-                  disabled={cart.length === 0}
-                >
-                  <Save className="w-4 h-4 mr-2" />
-                  Simpan Bill
+                <Button variant="outline" size="sm" className="flex-1 gap-1.5 text-xs" onClick={() => setDiscountDialogOpen(true)}>
+                  <Percent className="w-3.5 h-3.5" />
+                  Diskon
                 </Button>
-                <Button
-                  className="flex-1 h-12 text-sm font-semibold"
-                  onClick={() => { setCheckoutOpen(true); setPaymentMethodId(paymentMethods?.[0]?.id?.toString() ?? ''); setPaymentAmount(total.toString()); setIsQuickAdding(false); }}
-                >
-                  <CreditCard className="w-4 h-4 mr-2" />
+                {editingTxId && (
+                  <Button variant="outline" size="sm" className="flex-1 gap-1.5 text-xs text-destructive border-destructive/50 hover:bg-destructive/10" onClick={handleCancelFromCart}>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Batal
+                  </Button>
+                )}
+              </div>
+              <div className="flex gap-2">
+                <Button variant="secondary" size="sm" className="flex-1 gap-1.5 text-xs" onClick={saveOpenBill}>
+                  <Save className="w-3.5 h-3.5" />
+                  {editingTxId ? 'Simpan Bill' : 'Pending Bill'}
+                </Button>
+                <Button size="sm" className="flex-1 gap-1.5 text-xs" onClick={() => setCheckoutOpen(true)} disabled={cart.length === 0}>
+                  <Check className="w-3.5 h-3.5" />
                   Bayar
                 </Button>
               </div>
-
-              {editingTxId && can('delete_transaction') && (
-                <Button
-                  variant="outline"
-                  className="w-full h-10 text-xs text-destructive border-destructive/30 hover:bg-destructive/5"
-                  onClick={handleCancelFromCart}
-                >
-                  <Trash2 className="w-3.5 h-3.5 mr-1.5" />
-                  Batalkan Bill Ini
-                </Button>
-              )}
             </div>
           </div>
         )}
       </div>
-      </div>{/* end flex row */}
 
-      {/* Cart FAB (mobile only) */}
-      {cartCount > 0 && (
-        <button
-          onClick={() => setCartOpen(true)}
-          className="md:hidden fixed bottom-24 right-4 flex items-center gap-2 bg-primary text-primary-foreground px-5 py-3 rounded-full shadow-xl active:scale-95 transition-transform z-40"
-        >
-          <ShoppingCart className="w-5 h-5" />
-          <span className="font-bold text-sm">{cartCount} item</span>
-          <span className="text-sm font-bold">• Rp {total.toLocaleString('id-ID')}</span>
-        </button>
+      {/* Mobile Cart FAB */}
+      {cart.length > 0 && (
+        <div className="md:hidden fixed bottom-20 left-1/2 -translate-x-1/2 z-40">
+          <Button
+            className="h-12 px-6 gap-2 shadow-lg rounded-full"
+            onClick={() => setCartOpen(true)}
+          >
+            <ShoppingCart className="w-5 h-5" />
+            <span className="font-bold">{cartCount} item</span>
+            <span className="text-sm opacity-90">— {rp(total)}</span>
+          </Button>
+        </div>
       )}
 
-      {/* Cart Sheet (mobile only) */}
-      <div className="md:hidden">
-      <Sheet open={cartOpen} onOpenChange={(open) => { setCartOpen(open); if (!open) setEditingItemNotes(null); }}>
-        <SheetContent side="bottom" className="h-[85vh] rounded-t-2xl max-w-lg mx-auto">
-          <SheetHeader>
-            <SheetTitle className="text-left">
+      {/* Mobile Cart Sheet */}
+      <Sheet open={cartOpen} onOpenChange={setCartOpen}>
+        <SheetContent side="bottom" className="h-[85vh] rounded-t-2xl max-w-lg md:max-w-xl mx-auto flex flex-col p-0">
+          <SheetHeader className="shrink-0 p-4 border-b border-border">
+            <SheetTitle className="flex items-center gap-2">
+              <ShoppingCart className="w-4 h-4 text-primary" />
               Keranjang ({cartCount} item)
-              {editingTxId && <span className="text-xs font-normal text-muted-foreground ml-2">— edit open bill</span>}
+              {editingTxId && <span className="text-xs font-normal text-muted-foreground">— edit</span>}
             </SheetTitle>
           </SheetHeader>
-          <div className="flex flex-col h-full mt-4">
-            <div className="flex-1 overflow-y-auto space-y-3 pb-4">
-              {cart.map(item => (
-                <div key={item.product.id} className="bg-muted/50 p-3 rounded-xl space-y-1.5">
-                  <div className="flex items-center gap-3">
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-semibold truncate">{item.product.name}</p>
-                      <p className="text-xs text-muted-foreground">Rp {item.product.price.toLocaleString('id-ID')} × {item.qty}</p>
-                      {item.discountType && getItemDiscountAmount(item) > 0 && (
-                        <p className="text-[10px] text-destructive">
-                          Diskon: {item.discountType === 'percentage' ? `${item.discountValue}%` : rp(item.discountValue)} (-{rp(getItemDiscountAmount(item))})
-                        </p>
-                      )}
-                      <p className="text-sm font-bold text-primary">{rp(getItemSubtotal(item))}</p>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <Button variant="outline" size="icon" className="h-8 w-8 rounded-full" onClick={() => item.qty === 1 ? removeFromCart(item.product.id!) : updateQty(item.product.id!, -1)}>
-                        {item.qty === 1 ? <X className="w-3 h-3" /> : <Minus className="w-3 h-3" />}
-                      </Button>
-                      <input
-                        key={item.qty}
-                        type="number"
-                        inputMode="numeric"
-                        defaultValue={item.qty}
-                        onBlur={e => {
-                          const val = parseInt(e.target.value);
-                          if (!isNaN(val) && val >= 1) {
-                            if (isStockManaged(item.product) && val > item.product.stock) {
-                              toast.error(`Stok tidak cukup, maksimal ${item.product.stock}`);
-                              e.target.value = String(item.product.stock);
-                              setCart(prev => prev.map(c => c.product.id === item.product.id ? { ...c, qty: item.product.stock } : c));
+          {cart.length === 0 ? (
+            <div className="flex-1 flex items-center justify-center p-8">
+              <p className="text-sm text-muted-foreground">Keranjang kosong</p>
+            </div>
+          ) : (
+            <div className="flex flex-col flex-1 overflow-hidden">
+              <div className="flex-1 overflow-y-auto space-y-3 p-4">
+                {cart.map(item => (
+                  <div key={item.product.id} className="bg-muted/50 p-3 rounded-xl space-y-1.5">
+                    <div className="flex items-center gap-3">
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-semibold truncate">{item.product.name}</p>
+                        <p className="text-xs text-muted-foreground">Rp {item.unitPrice.toLocaleString('id-ID')}/{item.selectedUnit} × {item.qty}</p>
+                        {item.discountType && getItemDiscountAmount(item) > 0 && (
+                          <p className="text-[10px] text-destructive">
+                            Diskon: {item.discountType === 'percentage' ? `${item.discountValue}%` : rp(item.discountValue)} (-{rp(getItemDiscountAmount(item))})
+                          </p>
+                        )}
+                        <p className="text-sm font-bold text-primary">{rp(getItemSubtotal(item))}</p>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <Button variant="outline" size="icon" className="h-8 w-8 rounded-full" onClick={() => item.qty === 1 ? removeFromCart(item.product.id!) : updateQty(item.product.id!, -1)}>
+                          {item.qty === 1 ? <X className="w-3 h-3" /> : <Minus className="w-3 h-3" />}
+                        </Button>
+                        <input
+                          key={item.qty}
+                          type="number"
+                          inputMode="numeric"
+                          defaultValue={item.qty}
+                          onBlur={e => {
+                            const val = parseInt(e.target.value);
+                            if (!isNaN(val) && val >= 1) {
+                              if (isStockManaged(item.product) && val > item.product.stock) {
+                                toast.error(`Stok tidak cukup, maksimal ${item.product.stock}`);
+                                e.target.value = String(item.product.stock);
+                                setCart(prev => prev.map(c => c.product.id === item.product.id ? { ...c, qty: item.product.stock } : c));
+                              } else {
+                                setCart(prev => prev.map(c => c.product.id === item.product.id ? { ...c, qty: val } : c));
+                              }
                             } else {
-                              setCart(prev => prev.map(c => c.product.id === item.product.id ? { ...c, qty: val } : c));
+                              e.target.value = String(item.qty);
                             }
-                          } else {
-                            e.target.value = String(item.qty);
-                          }
-                        }}
-                        onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
-                        className="w-10 h-8 text-center text-sm font-bold bg-transparent border border-input rounded-md focus:outline-none focus:ring-1 focus:ring-primary [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                      />
-                      <Button variant="outline" size="icon" className="h-8 w-8 rounded-full" onClick={() => updateQty(item.product.id!, 1)}>
-                        <Plus className="w-3 h-3" />
-                      </Button>
+                          }}
+                          onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
+                          className="w-10 h-8 text-center text-sm font-bold bg-transparent border border-input rounded-md focus:outline-none focus:ring-1 focus:ring-primary [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                        />
+                        <Button variant="outline" size="icon" className="h-8 w-8 rounded-full" onClick={() => updateQty(item.product.id!, 1)}>
+                          <Plus className="w-3 h-3" />
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                  {/* Item notes & discount row */}
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {item.notes ? (
-                      <button
-                        className="flex items-center gap-1 text-[10px] text-accent bg-accent/10 px-2 py-0.5 rounded-full"
-                        onClick={() => { setEditingItemNotes(item.product.id!); setTempItemNotes(item.notes || ''); }}
-                      >
-                        <Pencil className="w-2.5 h-2.5" />
-                        {item.notes}
-                      </button>
-                    ) : (
-                      <button
-                        className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-primary transition-colors"
-                        onClick={() => { setEditingItemNotes(item.product.id!); setTempItemNotes(''); }}
-                      >
-                        <Pencil className="w-2.5 h-2.5" />
-                        Tambah catatan
-                      </button>
-                    )}
-                    {item.discountType ? (
-                      <button
-                        className="flex items-center gap-1 text-[10px] text-destructive bg-destructive/10 px-2 py-0.5 rounded-full"
-                        onClick={() => openItemDiscount(item)}
-                      >
-                        <Tag className="w-2.5 h-2.5" />
-                        Ubah diskon
-                      </button>
-                    ) : (
-                      <button
-                        className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-primary transition-colors"
-                        onClick={() => openItemDiscount(item)}
-                      >
-                        <Tag className="w-2.5 h-2.5" />
-                        Tambah diskon
-                      </button>
-                    )}
-                  </div>
-                  {/* Inline notes editor */}
-                  {editingItemNotes === item.product.id && (
-                    <div className="flex gap-2 items-center">
-                      <Input
-                        autoFocus
-                        value={tempItemNotes}
-                        onChange={e => setTempItemNotes(e.target.value)}
-                        placeholder="Contoh: less sugar..."
-                        className="h-8 text-xs"
-                        onKeyDown={e => {
-                          if (e.key === 'Enter') { updateItemNotes(item.product.id!, tempItemNotes); setEditingItemNotes(null); }
-                          if (e.key === 'Escape') setEditingItemNotes(null);
-                        }}
-                      />
-                      <Button size="sm" className="h-8 text-xs" onClick={() => { updateItemNotes(item.product.id!, tempItemNotes); setEditingItemNotes(null); }}>OK</Button>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {item.notes ? (
+                        <button
+                          className="flex items-center gap-1 text-[10px] text-accent bg-accent/10 px-2 py-0.5 rounded-full"
+                          onClick={() => { setEditingItemNotes(item.product.id!); setTempItemNotes(item.notes || ''); }}
+                        >
+                          <Pencil className="w-2.5 h-2.5" />
+                          {item.notes}
+                        </button>
+                      ) : (
+                        <button
+                          className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-primary transition-colors"
+                          onClick={() => { setEditingItemNotes(item.product.id!); setTempItemNotes(''); }}
+                        >
+                          <Pencil className="w-2.5 h-2.5" />
+                          Tambah catatan
+                        </button>
+                      )}
+                      {item.discountType ? (
+                        <button
+                          className="flex items-center gap-1 text-[10px] text-destructive bg-destructive/10 px-2 py-0.5 rounded-full"
+                          onClick={() => openItemDiscount(item)}
+                        >
+                          <Tag className="w-2.5 h-2.5" />
+                          Ubah diskon
+                        </button>
+                      ) : (
+                        <button
+                          className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-primary transition-colors"
+                          onClick={() => openItemDiscount(item)}
+                        >
+                          <Tag className="w-2.5 h-2.5" />
+                          Tambah diskon
+                        </button>
+                      )}
                     </div>
+                    {editingItemNotes === item.product.id && (
+                      <div className="flex gap-2 items-center">
+                        <Input
+                          autoFocus
+                          value={tempItemNotes}
+                          onChange={e => setTempItemNotes(e.target.value)}
+                          placeholder="Contoh: catatan item..."
+                          className="h-8 text-xs"
+                          onKeyDown={e => {
+                            if (e.key === 'Enter') {
+                              updateItemNotes(item.product.id!, tempItemNotes);
+                              setEditingItemNotes(null);
+                            }
+                            if (e.key === 'Escape') {
+                              setEditingItemNotes(null);
+                            }
+                          }}
+                          onBlur={() => {
+                            updateItemNotes(item.product.id!, tempItemNotes);
+                            setEditingItemNotes(null);
+                          }}
+                        />
+                        <Button variant="ghost" size="icon" className="h-8 w-8 shrink-0" onClick={() => setEditingItemNotes(null)}>
+                          <X className="w-3 h-3" />
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {/* Mobile Cart Summary with Profit Estimate */}
+              <div className="shrink-0 border-t border-border p-4 space-y-2 bg-card">
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Subtotal</span>
+                  <span className="font-semibold">{rp(subtotal)}</span>
+                </div>
+                {totalCogs > 0 && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">HPP</span>
+                    <span className="font-semibold text-muted-foreground">{rp(totalCogs)}</span>
+                  </div>
+                )}
+                {totalCogs > 0 && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">Estimasi Laba</span>
+                    <span className="font-semibold text-green-600">{rp(totalProfit)}</span>
+                  </div>
+                )}
+                {txDiscountType && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">Diskon Transaksi</span>
+                    <span className="font-semibold text-destructive">-{rp(txDiscountAmount)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between text-base font-bold border-t border-border pt-2">
+                  <span>Total</span>
+                  <span className="text-primary">{rp(total)}</span>
+                </div>
+              </div>
+
+              {/* Mobile Action Buttons */}
+              <div className="shrink-0 border-t border-border p-4 space-y-2 bg-card">
+                <div className="flex gap-2">
+                  <Button variant="outline" size="sm" className="flex-1 gap-1.5 text-xs" onClick={() => setDiscountDialogOpen(true)}>
+                    <Percent className="w-3.5 h-3.5" />
+                    Diskon
+                  </Button>
+                  {editingTxId && (
+                    <Button variant="outline" size="sm" className="flex-1 gap-1.5 text-xs text-destructive border-destructive/50 hover:bg-destructive/10" onClick={handleCancelFromCart}>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Batal
+                    </Button>
                   )}
                 </div>
-              ))}
+                <div className="flex gap-2">
+                  <Button variant="secondary" size="sm" className="flex-1 gap-1.5 text-xs" onClick={saveOpenBill}>
+                    <Save className="w-3.5 h-3.5" />
+                    {editingTxId ? 'Simpan Bill' : 'Pending Bill'}
+                  </Button>
+                  <Button size="sm" className="flex-1 gap-1.5 text-xs" onClick={() => setCheckoutOpen(true)} disabled={cart.length === 0}>
+                    <Check className="w-3.5 h-3.5" />
+                    Bayar
+                  </Button>
+                </div>
+              </div>
             </div>
+          )}
+        </SheetContent>
+      </Sheet>
 
-            {/* Customer / Table quick inputs */}
-            <div className="flex gap-2 mb-2">
+      {/* Checkout Dialog */}
+      <Dialog open={checkoutOpen} onOpenChange={setCheckoutOpen}>
+        <DialogContent className="max-w-[95vw] rounded-xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <CreditCard className="w-4 h-4 text-primary" />
+              Pembayaran
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            {/* Customer */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-muted-foreground">Pelanggan</label>
               <CustomerPicker
                 customers={customers ?? []}
                 value={customerName}
                 customerId={customerId}
                 onChange={(name, id) => { setCustomerName(name); setCustomerId(id); }}
-                className="flex-1 [&_input]:h-9 [&_input]:text-xs"
               />
-              <div className="relative flex-[0.6]">
-                <Hash className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+            </div>
+
+            {/* Notes */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-muted-foreground flex items-center gap-1">
+                <FileText className="w-3 h-3" />
+                Catatan
+              </label>
+              <Input
+                value={remarks}
+                onChange={e => setRemarks(e.target.value)}
+                placeholder="Catatan transaksi (opsional)..."
+                className="h-10"
+              />
+            </div>
+
+            {/* Summary */}
+            <div className="bg-muted/50 rounded-xl p-4 space-y-2">
+              <div className="flex justify-between text-sm">
+                <span className="text-muted-foreground">Subtotal</span>
+                <span>{rp(subtotal)}</span>
+              </div>
+              {totalCogs > 0 && (
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">HPP</span>
+                  <span className="text-muted-foreground">{rp(totalCogs)}</span>
+                </div>
+              )}
+              {totalCogs > 0 && (
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Estimasi Laba</span>
+                  <span className="text-green-600">{rp(totalProfit)}</span>
+                </div>
+              )}
+              {txDiscountType && (
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Diskon Transaksi</span>
+                  <span className="text-destructive">-{rp(txDiscountAmount)}</span>
+                </div>
+              )}
+              <div className="flex justify-between text-base font-bold border-t border-border pt-2">
+                <span>Total</span>
+                <span className="text-primary">{rp(total)}</span>
+              </div>
+            </div>
+
+            {/* Payment Method */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-muted-foreground">Metode Pembayaran</label>
+              <Select value={paymentMethodId} onValueChange={setPaymentMethodId}>
+                <SelectTrigger className="h-11">
+                  <SelectValue placeholder="Pilih metode pembayaran" />
+                </SelectTrigger>
+                <SelectContent>
+                  {paymentMethods?.map(pm => (
+                    <SelectItem key={pm.id} value={String(pm.id)}>
+                      {pm.icon} {pm.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {/* Payment Amount */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-muted-foreground">Jumlah Dibayar</label>
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground font-semibold">Rp</span>
                 <Input
-                  placeholder="Meja"
-                  value={tableNumber}
-                  onChange={e => setTableNumber(e.target.value)}
-                  className="pl-8 h-9 text-xs"
+                  type="number"
+                  inputMode="numeric"
+                  value={paymentAmount}
+                  onChange={e => setPaymentAmount(e.target.value)}
+                  placeholder="0"
+                  className="pl-10 h-11 text-lg font-bold"
                 />
               </div>
             </div>
 
-            {/* Summary */}
-            <div className="border-t pt-4 space-y-3 pb-6">
-              {txDiscountAmount > 0 ? (
-                <button
-                  onClick={() => { setTempDiscountType(txDiscountType!); setTempDiscountValue(txDiscountValue); setDiscountDialogOpen(true); }}
-                  className="flex items-center gap-1.5 text-xs text-destructive font-medium"
-                >
-                  <Tag className="w-3.5 h-3.5" />
-                  Diskon: {txDiscountType === 'percentage' ? `${txDiscountValue}%` : `Rp ${Number(txDiscountValue).toLocaleString('id-ID')}`}
-                  <span className="text-[10px] underline ml-1">Ubah</span>
-                </button>
-              ) : (
-                <button
-                  onClick={() => { setTempDiscountType('nominal'); setTempDiscountValue(''); setDiscountDialogOpen(true); }}
-                  className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-primary transition-colors"
-                >
-                  <Tag className="w-3.5 h-3.5" />
-                  <span>Tambah Diskon</span>
-                </button>
-              )}
-
-              <div className="flex justify-between text-sm">
-                <span className="text-muted-foreground">Subtotal</span>
-                <span className="font-medium">{rp(subtotal)}</span>
-              </div>
-              {txDiscountAmount > 0 && (
-                <div className="flex justify-between text-sm text-destructive">
-                  <span>Diskon</span>
-                  <span>-{rp(txDiscountAmount)}</span>
-                </div>
-              )}
-              <div className="flex justify-between text-lg font-bold">
-                <span>Total</span>
-                <span className="text-primary">{rp(total)}</span>
-              </div>
-
-              {/* Action buttons */}
-              <div className="flex gap-2">
+            {/* Quick Amount Buttons */}
+            <div className="flex gap-2 flex-wrap">
+              {[5000, 10000, 20000, 50000, 100000].map(amount => (
                 <Button
+                  key={amount}
                   variant="outline"
-                  className="flex-1 h-12 text-sm font-semibold"
-                  onClick={saveOpenBill}
-                  disabled={cart.length === 0}
+                  size="sm"
+                  className="text-xs"
+                  onClick={() => setPaymentAmount(String(amount))}
                 >
-                  <Save className="w-4 h-4 mr-2" />
-                  Simpan Bill
+                  Rp {amount.toLocaleString('id-ID')}
                 </Button>
-                <Button
-                  className="flex-1 h-12 text-sm font-semibold"
-                  onClick={() => { setCheckoutOpen(true); setPaymentMethodId(paymentMethods?.[0]?.id?.toString() ?? ''); setPaymentAmount(total.toString()); setIsQuickAdding(false); }}
-                >
-                  <CreditCard className="w-4 h-4 mr-2" />
-                  Bayar
-                </Button>
-              </div>
-
-              {editingTxId && can('delete_transaction') && (
-                <Button
-                  variant="outline"
-                  className="w-full h-10 text-xs text-destructive border-destructive/30 hover:bg-destructive/5"
-                  onClick={handleCancelFromCart}
-                >
-                  <Trash2 className="w-3.5 h-3.5 mr-1.5" />
-                  Batalkan Bill Ini
-                </Button>
-              )}
+              ))}
+              <Button
+                variant="outline"
+                size="sm"
+                className="text-xs"
+                onClick={() => setPaymentAmount(String(Math.ceil(total / 1000) * 1000))}
+              >
+                Pas ({rp(Math.ceil(total / 1000) * 1000)})
+              </Button>
             </div>
+
+            {/* Change Display */}
+            {paidAmount >= total && paymentMethodId && (
+              <div className="bg-green-50 dark:bg-green-950/30 rounded-xl p-4 text-center">
+                <p className="text-xs text-muted-foreground">Kembalian</p>
+                <p className="text-2xl font-bold text-green-600">{rp(change)}</p>
+              </div>
+            )}
+
+            {/* Pay Button */}
+            <Button
+              className="w-full h-12 gap-2 text-base"
+              disabled={!paymentMethodId || paidAmount < total}
+              onClick={handleCheckout}
+            >
+              <Check className="w-5 h-5" />
+              Bayar {rp(total)}
+            </Button>
           </div>
-        </SheetContent>
-      </Sheet>
-      </div>{/* end mobile cart wrapper */}
+        </DialogContent>
+      </Dialog>
+
+      {/* Transaction Discount Dialog */}
+      <Dialog open={discountDialogOpen} onOpenChange={setDiscountDialogOpen}>
+        <DialogContent className="max-w-[90vw] rounded-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Percent className="w-4 h-4 text-primary" />
+              Diskon Transaksi
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="flex gap-2">
+              <Button
+                variant={tempDiscountType === 'nominal' ? 'default' : 'outline'}
+                size="sm"
+                className="flex-1"
+                onClick={() => setTempDiscountType('nominal')}
+              >
+                <Banknote className="w-4 h-4 mr-1" />
+                Nominal (Rp)
+              </Button>
+              <Button
+                variant={tempDiscountType === 'percentage' ? 'default' : 'outline'}
+                size="sm"
+                className="flex-1"
+                onClick={() => setTempDiscountType('percentage')}
+              >
+                <Percent className="w-4 h-4 mr-1" />
+                Persen (%)
+              </Button>
+            </div>
+            <div className="relative">
+              {tempDiscountType === 'nominal' && (
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground font-semibold">Rp</span>
+              )}
+              <Input
+                type="number"
+                inputMode="numeric"
+                value={tempDiscountValue}
+                onChange={e => setTempDiscountValue(e.target.value)}
+                placeholder={tempDiscountType === 'nominal' ? '0' : '0%'}
+                className={cn('h-11 text-lg font-bold', tempDiscountType === 'nominal' && 'pl-10')}
+              />
+            </div>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                className="flex-1"
+                onClick={() => {
+                  setDiscountDialogOpen(false);
+                }}
+              >
+                Batal
+              </Button>
+              <Button
+                className="flex-1"
+                onClick={() => {
+                  setTxDiscountType(tempDiscountType);
+                  setTxDiscountValue(tempDiscountValue);
+                  setDiscountDialogOpen(false);
+                }}
+              >
+                Terapkan
+              </Button>
+            </div>
+            {txDiscountType && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="w-full text-destructive text-xs"
+                onClick={() => {
+                  setTxDiscountType(null);
+                  setTxDiscountValue('');
+                  setDiscountDialogOpen(false);
+                }}
+              >
+                Hapus diskon
+              </Button>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Item Discount Dialog */}
+      <Dialog open={itemDiscountTargetId != null} onOpenChange={(open) => { if (!open) setItemDiscountTargetId(null); }}>
+        <DialogContent className="max-w-[90vw] rounded-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Tag className="w-4 h-4 text-primary" />
+              Diskon Item
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="flex gap-2">
+              <Button
+                variant={itemDiscountType === 'nominal' ? 'default' : 'outline'}
+                size="sm"
+                className="flex-1"
+                onClick={() => setItemDiscountType('nominal')}
+              >
+                <Banknote className="w-4 h-4 mr-1" />
+                Nominal (Rp)
+              </Button>
+              <Button
+                variant={itemDiscountType === 'percentage' ? 'default' : 'outline'}
+                size="sm"
+                className="flex-1"
+                onClick={() => setItemDiscountType('percentage')}
+              >
+                <Percent className="w-4 h-4 mr-1" />
+                Persen (%)
+              </Button>
+            </div>
+            <div className="relative">
+              {itemDiscountType === 'nominal' && (
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground font-semibold">Rp</span>
+              )}
+              <Input
+                type="number"
+                inputMode="numeric"
+                value={itemDiscountValue}
+                onChange={e => setItemDiscountValue(e.target.value)}
+                placeholder={itemDiscountType === 'nominal' ? '0' : '0%'}
+                className={cn('h-11 text-lg font-bold', itemDiscountType === 'nominal' && 'pl-10')}
+              />
+            </div>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                className="flex-1"
+                onClick={() => setItemDiscountTargetId(null)}
+              >
+                Batal
+              </Button>
+              <Button
+                className="flex-1"
+                onClick={saveItemDiscount}
+              >
+                Terapkan
+              </Button>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="w-full text-destructive text-xs"
+              onClick={clearItemDiscount}
+            >
+              Hapus diskon item
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Receipt Dialog */}
+      {lastTransaction && (
+        <ReceiptDialog
+          open={receiptOpen}
+          onClose={() => { setReceiptOpen(false); setLastTransaction(null); setLastTxItems([]); }}
+          transaction={lastTransaction}
+          items={lastTxItems}
+          storeSettings={storeSettings ?? undefined}
+          paymentMethodName={paymentMethods?.find(pm => pm.id === lastTransaction.paymentMethodId)?.name ?? ''}
+          cashierName={allUsers?.find(u => u.id === lastTransaction.createdBy)?.name ?? currentUser?.name ?? ''}
+        />
+      )}
+
+      {/* Barcode Scanner Dialog */}
+      <BarcodeScanner
+        open={scannerOpen}
+        onScan={handleScan}
+        onClose={() => setScannerOpen(false)}
+      />
+
+      {/* Cancel Bill Dialog */}
+      <AlertDialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
+        <AlertDialogContent className="max-w-[90vw] rounded-xl">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Batalkan Bill?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Bill {cancelTargetTx?.receiptNumber} akan dibatalkan dan stok akan dikembalikan. Tindakan ini tidak dapat dibatalkan.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Tutup</AlertDialogCancel>
+            <AlertDialogAction className="bg-destructive hover:bg-destructive/90" onClick={() => cancelTargetTx && cancelOpenBill(cancelTargetTx)}>
+              Ya, batalkan
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Open Bills Sheet */}
       <Sheet open={openBillsOpen} onOpenChange={setOpenBillsOpen}>
-        <SheetContent side="bottom" className="h-[80vh] rounded-t-2xl max-w-lg md:max-w-xl mx-auto flex flex-col">
-          <SheetHeader>
-            <SheetTitle className="text-left flex items-center gap-2">
+        <SheetContent side="bottom" className="h-[80vh] rounded-t-2xl max-w-lg md:max-w-xl mx-auto flex flex-col p-0">
+          <SheetHeader className="shrink-0 p-4 border-b border-border">
+            <SheetTitle className="flex items-center gap-2">
               <ClipboardList className="w-4 h-4 text-primary" />
-              Open Bills ({openBillsCount})
+              Pending Bills
+              {openBillsCount > 0 && <span className="text-xs font-normal text-muted-foreground">({openBillsCount})</span>}
             </SheetTitle>
           </SheetHeader>
-          <div className="mt-4 flex-1 min-h-0 overflow-y-auto pb-6 space-y-2">
-            {!openBills || openBills.length === 0 ? (
+          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+            {(!openBills || openBills.length === 0) ? (
               <div className="text-center py-12">
-                <ClipboardList className="w-10 h-10 text-muted-foreground/30 mx-auto mb-3" />
-                <p className="text-sm text-muted-foreground">Tidak ada open bill</p>
+                <p className="text-sm text-muted-foreground">Tidak ada pending bill</p>
               </div>
             ) : (
               openBills.map(bill => (
                 <Card key={bill.id} className="border-0 shadow-sm">
-                  <CardContent className="p-3">
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="flex items-center gap-2">
-                        <Badge variant="secondary" className="text-[10px]">{bill.receiptNumber}</Badge>
-                        <span className="text-[10px] text-muted-foreground">
-                          {bill.openedAt ? format(new Date(bill.openedAt), 'dd/MM HH:mm', { locale: localeId }) : ''}
-                        </span>
-                      </div>
-                      <span className="text-sm font-bold text-primary">{rp(bill.total)}</span>
-                    </div>
-                    <div className="flex gap-1.5 text-[10px] text-muted-foreground mb-2">
-                      {bill.customerName && <span>👤 {bill.customerName}</span>}
-                      {bill.tableNumber && <span>🪑 Meja {bill.tableNumber}</span>}
-                      {bill.remarks && <span className="truncate max-w-[120px]">📝 {bill.remarks}</span>}
-                    </div>
-                    <div className="flex gap-2">
-                      <Button size="sm" className="h-8 text-xs flex-1" onClick={() => loadOpenBill(bill)}>
-                        Lanjutkan
-                      </Button>
-                      {can('delete_transaction') && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-8 text-xs text-destructive border-destructive/30"
-                          onClick={() => handleCancelFromList(bill)}
-                        >
-                          Batal
-                        </Button>
+                  <CardContent className="p-3 flex items-center gap-3">
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-semibold">{bill.receiptNumber}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {bill.date ? format(new Date(bill.date), 'dd MMM yyyy HH:mm', { locale: localeId }) : '-'}
+                      </p>
+                      {bill.customerName && (
+                        <p className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
+                          <User className="w-3 h-3" />
+                          {bill.customerName}
+                        </p>
                       )}
+                      <p className="text-sm font-bold text-primary mt-1">{rp(bill.total)}</p>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <Button variant="outline" size="sm" className="h-8 text-xs gap-1" onClick={() => loadOpenBill(bill)}>
+                        <Pencil className="w-3 h-3" />
+                        Edit
+                      </Button>
+                      <Button variant="outline" size="sm" className="h-8 text-xs gap-1 text-destructive border-destructive/50 hover:bg-destructive/10" onClick={() => handleCancelFromList(bill)}>
+                        <Trash2 className="w-3 h-3" />
+                      </Button>
                     </div>
                   </CardContent>
                 </Card>
@@ -1155,305 +1439,91 @@ export default function Kasir() {
           </div>
         </SheetContent>
       </Sheet>
-
-      {/* Checkout Dialog */}
-      <Dialog open={checkoutOpen} onOpenChange={setCheckoutOpen}>
-        <DialogContent className="max-w-[95vw] rounded-xl">
-          <DialogHeader>
-            <DialogTitle>Pembayaran</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4 mt-2">
-            <div className="text-center py-3 bg-primary/5 rounded-xl">
-              <p className="text-sm text-muted-foreground">Total Bayar</p>
-              <p className="text-3xl font-bold text-primary">{rp(total)}</p>
-            </div>
-
-            <div className="space-y-1.5">
-              <p className="text-sm font-medium">Metode Pembayaran</p>
-              <div className="grid grid-cols-3 gap-2">
-                {paymentMethods?.map(pm => (
-                  <button key={pm.id} onClick={() => setPaymentMethodId(pm.id!.toString())} className={cn('p-3 rounded-xl text-xs font-semibold border-2 transition-colors', paymentMethodId === pm.id!.toString() ? 'border-primary bg-primary/5 text-primary' : 'border-muted bg-muted/50 text-muted-foreground')}>
-                    {pm.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <p className="text-sm font-medium">Jumlah Bayar</p>
-              <Input
-                type="number"
-                inputMode="numeric"
-                value={paymentAmount === '0' ? '' : paymentAmount}
-                onChange={e => { setPaymentAmount(e.target.value || '0'); setIsQuickAdding(true); }}
-                placeholder="Masukkan jumlah bayar..."
-                className="h-12 text-lg font-bold text-center"
-              />
-              <div className="flex flex-wrap gap-1.5">
-                {[1000, 2000, 5000, 10000, 20000, 50000, 100000].map(nom => (
-                  <button
-                    key={nom}
-                    onClick={() => {
-                      if (!isQuickAdding) {
-                        setPaymentAmount(String(nom));
-                        setIsQuickAdding(true);
-                      } else {
-                        setPaymentAmount(prev => String((Number(prev) || 0) + nom));
-                      }
-                    }}
-                    className="flex-1 min-w-[calc(25%-6px)] h-9 rounded-lg border border-border bg-muted/50 text-xs font-semibold text-foreground hover:bg-primary/10 hover:border-primary hover:text-primary active:scale-95 transition-all"
-                  >
-                    {nom >= 1000 ? `${(nom / 1000)}K` : nom}
-                  </button>
-                ))}
-                <button
-                  onClick={() => { setPaymentAmount(total.toString()); setIsQuickAdding(false); }}
-                  className="flex-1 min-w-[calc(25%-6px)] h-9 rounded-lg border border-primary/30 bg-primary/5 text-xs font-semibold text-primary hover:bg-primary/10 active:scale-95 transition-all"
-                >
-                  Uang Pas
-                </button>
-              </div>
-              <button
-                onClick={() => { setPaymentAmount('0'); setIsQuickAdding(false); }}
-                className="w-full text-xs text-muted-foreground hover:text-destructive transition-colors py-1"
-              >
-                Reset
-              </button>
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex gap-2">
-                <CustomerPicker
-                  customers={customers ?? []}
-                  value={customerName}
-                  customerId={customerId}
-                  onChange={(name, id) => { setCustomerName(name); setCustomerId(id); }}
-                  className="flex-1 [&_input]:h-10 [&_input]:text-sm"
-                />
-                <div className="relative flex-[0.7]">
-                  <Hash className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
-                  <Input
-                    placeholder="Meja"
-                    value={tableNumber}
-                    onChange={e => setTableNumber(e.target.value)}
-                    className="pl-8 h-10 text-sm"
-                  />
-                </div>
-              </div>
-              <Input
-                placeholder="Catatan tambahan (opsional)"
-                value={remarks}
-                onChange={e => setRemarks(e.target.value)}
-                className="h-10"
-              />
-            </div>
-
-            {paidAmount >= total && (
-              <div className="flex justify-between items-center bg-success/10 p-3 rounded-xl">
-                <span className="text-sm font-medium">Kembalian</span>
-                <span className="text-lg font-bold text-success">Rp {change.toLocaleString('id-ID')}</span>
-              </div>
-            )}
-
-            <Button className="w-full h-12 text-base font-semibold" onClick={handleCheckout} disabled={!paymentMethodId || paidAmount < total}>
-              <Check className="w-5 h-5 mr-2" />
-              Konfirmasi Transaksi
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Discount Dialog */}
-      <Dialog open={discountDialogOpen} onOpenChange={setDiscountDialogOpen}>
-        <DialogContent className="max-w-[95vw] rounded-xl">
-          <DialogHeader>
-            <DialogTitle>Diskon Transaksi</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4 mt-2">
-            <div className="space-y-1.5">
-              <p className="text-sm font-medium">Jenis Diskon</p>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  onClick={() => setTempDiscountType('nominal')}
-                  className={cn('p-3 rounded-xl text-sm font-semibold border-2 transition-colors', tempDiscountType === 'nominal' ? 'border-primary bg-primary/5 text-primary' : 'border-muted bg-muted/50 text-muted-foreground')}
-                >
-                  Nominal (Rp)
-                </button>
-                <button
-                  onClick={() => setTempDiscountType('percentage')}
-                  className={cn('p-3 rounded-xl text-sm font-semibold border-2 transition-colors', tempDiscountType === 'percentage' ? 'border-primary bg-primary/5 text-primary' : 'border-muted bg-muted/50 text-muted-foreground')}
-                >
-                  Persen (%)
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <p className="text-sm font-medium">{tempDiscountType === 'percentage' ? 'Persentase Diskon' : 'Jumlah Diskon'}</p>
-              <Input
-                type="number"
-                value={tempDiscountValue}
-                onChange={e => setTempDiscountValue(e.target.value)}
-                placeholder={tempDiscountType === 'percentage' ? 'Contoh: 10' : 'Contoh: 5000'}
-                className="h-12 text-lg font-bold text-center"
-              />
-              {tempDiscountType === 'percentage' && Number(tempDiscountValue) > 0 && (
-                <p className="text-xs text-muted-foreground text-center">
-                  = Rp {(subtotal * Number(tempDiscountValue) / 100).toLocaleString('id-ID')} dari Rp {subtotal.toLocaleString('id-ID')}
-                </p>
-              )}
-            </div>
-
-            <div className="flex gap-2">
-              {txDiscountType && (
-                <Button variant="outline" className="h-11 text-destructive border-destructive/30" onClick={() => {
-                  setTxDiscountType(null);
-                  setTxDiscountValue('');
-                  setDiscountDialogOpen(false);
-                }}>
-                  Hapus
-                </Button>
-              )}
-              <Button className="flex-1 h-11 font-semibold" onClick={() => {
-                if (Number(tempDiscountValue) > 0) {
-                  setTxDiscountType(tempDiscountType);
-                  setTxDiscountValue(tempDiscountValue);
-                } else {
-                  setTxDiscountType(null);
-                  setTxDiscountValue('');
-                }
-                setDiscountDialogOpen(false);
-              }}>
-                Simpan Diskon
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Item Discount Dialog */}
-      <Dialog open={itemDiscountTargetId !== null} onOpenChange={(open) => { if (!open) setItemDiscountTargetId(null); }}>
-        <DialogContent className="max-w-[95vw] rounded-xl">
-          <DialogHeader>
-            <DialogTitle>Diskon Item</DialogTitle>
-          </DialogHeader>
-          {(() => {
-            const target = cart.find(c => c.product.id === itemDiscountTargetId);
-            if (!target) return null;
-            const base = target.product.price * target.qty;
-            const rawValue = Number(itemDiscountValue) || 0;
-            const previewAmount = itemDiscountType === 'percentage'
-              ? base * Math.min(100, Math.max(0, rawValue)) / 100
-              : Math.min(base, Math.max(0, rawValue));
-            const exceedsCap = itemDiscountType === 'percentage' ? rawValue > 100 : rawValue > base;
-            return (
-              <div className="space-y-4 mt-2">
-                <div className="bg-muted/50 rounded-xl p-3">
-                  <p className="text-xs text-muted-foreground">Item</p>
-                  <p className="text-sm font-semibold">{target.product.name}</p>
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    Rp {target.product.price.toLocaleString('id-ID')} × {target.qty} = {rp(base)}
-                  </p>
-                </div>
-
-                <div className="space-y-1.5">
-                  <p className="text-sm font-medium">Jenis Diskon</p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      onClick={() => setItemDiscountType('nominal')}
-                      className={cn('p-3 rounded-xl text-sm font-semibold border-2 transition-colors', itemDiscountType === 'nominal' ? 'border-primary bg-primary/5 text-primary' : 'border-muted bg-muted/50 text-muted-foreground')}
-                    >
-                      Nominal (Rp)
-                    </button>
-                    <button
-                      onClick={() => setItemDiscountType('percentage')}
-                      className={cn('p-3 rounded-xl text-sm font-semibold border-2 transition-colors', itemDiscountType === 'percentage' ? 'border-primary bg-primary/5 text-primary' : 'border-muted bg-muted/50 text-muted-foreground')}
-                    >
-                      Persen (%)
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <p className="text-sm font-medium">{itemDiscountType === 'percentage' ? 'Persentase Diskon' : 'Jumlah Diskon'}</p>
-                  <Input
-                    type="number"
-                    inputMode="decimal"
-                    value={itemDiscountValue}
-                    onChange={e => setItemDiscountValue(e.target.value)}
-                    placeholder={itemDiscountType === 'percentage' ? 'Contoh: 10' : 'Contoh: 5000'}
-                    className="h-12 text-lg font-bold text-center"
-                    autoFocus
-                  />
-                  {rawValue > 0 && (
-                    <p className={cn('text-xs text-center', exceedsCap ? 'text-destructive' : 'text-muted-foreground')}>
-                      {exceedsCap
-                        ? `Dibatasi otomatis ke ${itemDiscountType === 'percentage' ? '100%' : rp(base)}`
-                        : `Diskon: -${rp(previewAmount)} → subtotal ${rp(Math.max(0, base - previewAmount))}`}
-                    </p>
-                  )}
-                </div>
-
-                <div className="flex gap-2">
-                  {target.discountType && (
-                    <Button
-                      variant="outline"
-                      className="h-11 text-destructive border-destructive/30"
-                      onClick={clearItemDiscount}
-                    >
-                      Hapus
-                    </Button>
-                  )}
-                  <Button className="flex-1 h-11 font-semibold" onClick={saveItemDiscount}>
-                    Simpan Diskon
-                  </Button>
-                </div>
-              </div>
-            );
-          })()}
-        </DialogContent>
-      </Dialog>
-
-      {/* Receipt Dialog */}
-      {lastTransaction && (
-        <Receipt
-          open={receiptOpen}
-          onClose={() => setReceiptOpen(false)}
-          transaction={lastTransaction}
-          items={lastTxItems}
-          storeSettings={storeSettings}
-          paymentMethodName={paymentMethods?.find(pm => pm.id === lastTransaction.paymentMethodId)?.name || 'Tunai'}
-          cashierName={lastTransaction.createdBy ? allUsers?.find(u => u.id === lastTransaction.createdBy)?.name : undefined}
-        />
-      )}
-
-      {/* Barcode Scanner */}
-      <BarcodeScanner
-        open={scannerOpen}
-        onClose={() => setScannerOpen(false)}
-        onScan={handleScan}
-      />
-
-      {/* Cancel Open Bill Confirmation */}
-      <AlertDialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
-        <AlertDialogContent className="max-w-[90vw] rounded-xl">
-          <AlertDialogHeader>
-            <AlertDialogTitle>Batalkan Bill?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Bill ini akan dihapus dan stok produk akan dikembalikan.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setCancelTargetTx(null)}>Tidak</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => cancelTargetTx && cancelOpenBill(cancelTargetTx)}
-            >
-              Batalkan Bill
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
+  </div>
+  );
+}
+
+// ============================================================
+// Product Card with Unit Selection
+// ============================================================
+function ProductCard({ product, onAdd }: { product: Product; onAdd: (product: Product, unit?: string) => Promise<void> }) {
+  const [unitDialogOpen, setUnitDialogOpen] = useState(false);
+  const [productUnits, setProductUnits] = useState<ProductUnit[]>([]);
+
+  const handleClick = async () => {
+    // Check if product has alternative units
+    const units = await getProductUnits(product.id!);
+    if (units.length > 0) {
+      setProductUnits(units);
+      setUnitDialogOpen(true);
+    } else {
+      onAdd(product);
+    }
+  };
+
+  const handleAddWithUnit = (unitName?: string) => {
+    setUnitDialogOpen(false);
+    onAdd(product, unitName);
+  };
+
+  return (
+    <>
+      <Card className="border-0 shadow-sm cursor-pointer hover:shadow-md transition-shadow active:scale-[0.98]" onClick={handleClick}>
+        <CardContent className="p-0">
+          <div className="w-full aspect-square bg-muted rounded-t-lg overflow-hidden flex items-center justify-center">
+            {product.photo ? (
+              <img src={product.photo} alt={product.name} className="w-full h-full object-cover" />
+            ) : (
+              <PackageIcon className="w-8 h-8 text-muted-foreground/30" />
+            )}
+          </div>
+          <div className="p-2.5">
+            <h3 className="text-xs font-semibold truncate">{product.name}</h3>
+            <p className="text-sm font-bold text-primary mt-0.5">Rp {product.price.toLocaleString('id-ID')}/{product.unit}</p>
+            {product.description && (
+              <p className="text-[10px] text-muted-foreground mt-0.5 truncate" title={product.description}>
+                {product.description}
+              </p>
+            )}
+            {isStockManaged(product) ? (
+              <p className="text-[10px] text-muted-foreground mt-0.5">Stok: {product.stock} {product.unit}</p>
+            ) : (
+              <p className="text-[10px] text-primary mt-0.5">Selalu tersedia</p>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      <Dialog open={unitDialogOpen} onOpenChange={setUnitDialogOpen}>
+        <DialogContent className="max-w-[85vw] rounded-xl">
+          <DialogHeader>
+            <DialogTitle className="text-sm">{product.name}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-2">
+            <p className="text-xs text-muted-foreground">Pilih satuan:</p>
+            <Button
+              variant="outline"
+              className="w-full justify-between h-12"
+              onClick={() => handleAddWithUnit(product.unit)}
+            >
+              <span>{product.unit}</span>
+              <span className="text-primary font-semibold">Rp {product.price.toLocaleString('id-ID')}</span>
+            </Button>
+            {productUnits.map(pu => (
+              <Button
+                key={pu.unitName}
+                variant="outline"
+                className="w-full justify-between h-12"
+                onClick={() => handleAddWithUnit(pu.unitName)}
+              >
+                <span>{pu.unitName} <span className="text-[10px] text-muted-foreground">(1 {pu.unitName} = {pu.conversionQty} {product.unit})</span></span>
+                <span className="text-primary font-semibold">Rp {(pu.price || product.price).toLocaleString('id-ID')}</span>
+              </Button>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

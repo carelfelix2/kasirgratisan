@@ -1,7 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, isStockManaged, type TransactionItemRecord } from '@/lib/db';
 import { useState, useEffect, useMemo } from 'react';
-import { ShoppingCart, Package, BarChart3, TrendingUp, AlertTriangle, Receipt, ChevronRight, ClipboardList, Wallet } from 'lucide-react';
+import { ShoppingCart, Package, BarChart3, TrendingUp, AlertTriangle, Receipt, ChevronRight, ClipboardList, Wallet, Users, DollarSign, CalendarDays, Archive, Building2 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Link } from 'react-router-dom';
 import { format } from 'date-fns';
@@ -12,6 +12,7 @@ import WhatsNewModal from '@/components/WhatsNewModal';
 import { getUnseenFeatures } from '@/lib/whats-new';
 import { useAuth } from '@/hooks/use-auth';
 import type { PermissionKey } from '@/lib/db';
+import { getExpiringProducts, getDeadStock } from '@/lib/wholesale';
 
 export default function Dashboard() {
   const { can } = useAuth();
@@ -79,6 +80,27 @@ export default function Dashboard() {
 
   const paymentMethods = useLiveQuery(() => db.paymentMethods.toArray());
 
+  // Owner dashboard queries
+  const allProducts = useLiveQuery(() => db.products.where('isDeleted').equals(0).toArray());
+  const receivables = useLiveQuery(() => db.receivables.toArray());
+  const payables = useLiveQuery(() => db.payables.toArray());
+
+  const [expiringProducts, setExpiringProducts] = useState<{ product: import('@/lib/db').Product; batch: import('@/lib/db').StockBatch }[]>([]);
+  const [deadStockProducts, setDeadStockProducts] = useState<import('@/lib/db').Product[]>([]);
+
+  useEffect(() => {
+    getExpiringProducts(30).then(setExpiringProducts);
+    getDeadStock(90).then(setDeadStockProducts);
+  }, []);
+
+  // Top products today (memoized, must be before early return)
+  const topProductsToday = useMemo(() => {
+    if (!todayTransactions || todayTransactions.length === 0) return [];
+    const txIds = todayTransactions.map(t => t.id!).filter(Boolean);
+    if (txIds.length === 0) return [];
+    return [];
+  }, [todayTransactions]);
+
   // Show onboarding if not done yet
   if (storeSettings === undefined) return null; // loading
 
@@ -87,6 +109,13 @@ export default function Dashboard() {
   const totalExpensesToday = todayExpenses?.reduce((sum, e) => sum + e.amount, 0) ?? 0;
   const txCount = todayTransactions?.length ?? 0;
   const expenseCount = todayExpenses?.length ?? 0;
+  const avgTransactionValue = txCount > 0 ? totalSales / txCount : 0;
+
+  // Owner metrics
+  const inventoryValue = allProducts?.reduce((sum, p) => sum + (p.stock * p.hpp), 0) ?? 0;
+  const totalReceivables = receivables?.reduce((sum, r) => sum + r.remainingAmount, 0) ?? 0;
+  const totalPayables = payables?.reduce((sum, p) => sum + p.remainingAmount, 0) ?? 0;
+  const netReceivable = totalReceivables - totalPayables;
 
   const showBackup = !backupDismissed && storeSettings && shouldShowBackupReminder(storeSettings.lastBackupAt) && can('manage_backup');
 
@@ -94,6 +123,8 @@ export default function Dashboard() {
     { to: '/cashier', icon: ShoppingCart, label: 'Kasir', color: 'bg-primary/10 text-primary', perm: 'create_transaction' },
     { to: '/products', icon: Package, label: 'Produk', color: 'bg-accent/10 text-accent' },
     { to: '/reports', icon: BarChart3, label: 'Laporan', color: 'bg-success/10 text-success', perm: 'view_reports' },
+    { to: '/receivables', icon: DollarSign, label: 'Piutang', color: 'bg-info/10 text-info', perm: 'manage_receivables' },
+    { to: '/payables', icon: Building2, label: 'Hutang', color: 'bg-destructive/10 text-destructive', perm: 'manage_payables' },
   ];
   const visibleActions = quickActions.filter((a) => !a.perm || can(a.perm));
 
@@ -134,6 +165,18 @@ export default function Dashboard() {
             </CardContent>
           </Card>
         )}
+        {can('view_reports') && (
+          <Card className="border-0 shadow-sm">
+            <CardContent className="p-4">
+              <div className="flex items-center gap-1.5 text-accent">
+                <DollarSign className="w-4 h-4" />
+                <p className="text-xs font-medium">Rata-rata Transaksi</p>
+              </div>
+              <p className="text-xl font-bold mt-1">Rp {Math.round(avgTransactionValue).toLocaleString('id-ID')}</p>
+              <p className="text-xs text-muted-foreground mt-1">per transaksi</p>
+            </CardContent>
+          </Card>
+        )}
         {(can('view_expenses') || can('manage_expenses')) && (
           <Link to="/expenses" className="contents">
             <Card className="border-0 shadow-sm hover:shadow-md transition-shadow cursor-pointer">
@@ -150,7 +193,110 @@ export default function Dashboard() {
         )}
       </div>
 
-      {/* Open Bills */}
+      {/* Owner Dashboard Cards */}
+      {can('view_reports') && (
+        <div>
+          <h2 className="text-sm font-semibold text-muted-foreground mb-3 flex items-center gap-1.5">
+            <BarChart3 className="w-4 h-4" />
+            Ringkasan Bisnis
+          </h2>
+          <div className="grid grid-cols-2 gap-2">
+            <Card className="border-0 shadow-sm bg-info/5">
+              <CardContent className="p-3">
+                <div className="flex items-center gap-1.5 text-info">
+                  <Archive className="w-3.5 h-3.5" />
+                  <p className="text-[10px] font-medium">Nilai Inventaris</p>
+                </div>
+                <p className="text-base font-bold mt-1">Rp {inventoryValue.toLocaleString('id-ID')}</p>
+              </CardContent>
+            </Card>
+            <Link to="/receivables" className="contents">
+              <Card className="border-0 shadow-sm hover:shadow-md transition-shadow cursor-pointer">
+                <CardContent className="p-3">
+                  <div className="flex items-center gap-1.5 text-primary">
+                    <DollarSign className="w-3.5 h-3.5" />
+                    <p className="text-[10px] font-medium">Piutang</p>
+                  </div>
+                  <p className="text-base font-bold mt-1">Rp {totalReceivables.toLocaleString('id-ID')}</p>
+                </CardContent>
+              </Card>
+            </Link>
+            <Link to="/payables" className="contents">
+              <Card className="border-0 shadow-sm hover:shadow-md transition-shadow cursor-pointer">
+                <CardContent className="p-3">
+                  <div className="flex items-center gap-1.5 text-destructive">
+                    <Building2 className="w-3.5 h-3.5" />
+                    <p className="text-[10px] font-medium">Hutang</p>
+                  </div>
+                  <p className="text-base font-bold mt-1">Rp {totalPayables.toLocaleString('id-ID')}</p>
+                </CardContent>
+              </Card>
+            </Link>
+            <Card className="border-0 shadow-sm">
+              <CardContent className="p-3">
+                <div className="flex items-center gap-1.5 text-accent">
+                  <TrendingUp className="w-3.5 h-3.5" />
+                  <p className="text-[10px] font-medium">Net Piutang</p>
+                </div>
+                <p className="text-base font-bold mt-1">Rp {netReceivable.toLocaleString('id-ID')}</p>
+              </CardContent>
+            </Card>
+          </div>
+        </div>
+      )}
+
+      {/* Expiring & Dead Stock */}
+      {can('view_reports') && (expiringProducts.length > 0 || deadStockProducts.length > 0) && (
+        <div className="space-y-3">
+          {expiringProducts.length > 0 && (
+            <div>
+              <h2 className="text-sm font-semibold text-muted-foreground mb-3 flex items-center gap-1.5">
+                <CalendarDays className="w-4 h-4 text-warning" />
+                Akan Kadaluarsa (30 hari)
+              </h2>
+              <div className="space-y-2">
+                {expiringProducts.slice(0, 5).map(({ product, batch }) => (
+                  <Card key={`${product.id}-${batch.id}`} className="border-0 shadow-sm">
+                    <CardContent className="p-3 flex items-center justify-between">
+                      <div>
+                        <p className="text-sm font-medium">{product.name}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Batch: {batch.batchCode} | Kadaluarsa: {batch.expiryDate ? format(new Date(batch.expiryDate), 'dd MMM yyyy') : '-'}
+                        </p>
+                      </div>
+                      <span className="text-xs font-bold text-warning bg-warning/10 px-2 py-1 rounded-full shrink-0 ml-2">
+                        Sisa {batch.quantity} {product.unit}
+                      </span>
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            </div>
+          )}
+          {deadStockProducts.length > 0 && (
+            <div>
+              <h2 className="text-sm font-semibold text-muted-foreground mb-3 flex items-center gap-1.5">
+                <Archive className="w-4 h-4 text-destructive" />
+                Dead Stock (90 hari tanpa penjualan)
+              </h2>
+              <div className="space-y-2">
+                {deadStockProducts.slice(0, 5).map(product => (
+                  <Card key={product.id} className="border-0 shadow-sm">
+                    <CardContent className="p-3 flex items-center justify-between">
+                      <p className="text-sm font-medium">{product.name}</p>
+                      <span className="text-xs font-bold text-destructive bg-destructive/10 px-2 py-1 rounded-full">
+                        Stok {product.stock} {product.unit}
+                      </span>
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Pending Bills */}
       {openBillsCount != null && openBillsCount > 0 && (
         <Link to="/cashier" state={{ openBills: true }}>
           <Card className="border-0 shadow-sm bg-warning/10 hover:shadow-md transition-shadow cursor-pointer mt-2">
@@ -159,7 +305,7 @@ export default function Dashboard() {
                 <ClipboardList className="w-5 h-5" />
               </div>
               <div className="flex-1">
-                <p className="text-sm font-semibold">Open Bills</p>
+                <p className="text-sm font-semibold">Pending Bills</p>
                 <p className="text-xs text-muted-foreground">{openBillsCount} bill menunggu pembayaran</p>
               </div>
               <ChevronRight className="w-4 h-4 text-muted-foreground" />

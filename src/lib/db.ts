@@ -13,7 +13,9 @@ export type PermissionKey =
   | 'manage_backup'
   | 'manage_store_settings'
   | 'manage_expenses'
-  | 'view_expenses';
+  | 'view_expenses'
+  | 'manage_receivables'
+  | 'manage_payables';
 
 export const ALL_PERMISSIONS: PermissionKey[] = [
   'create_transaction',
@@ -28,6 +30,8 @@ export const ALL_PERMISSIONS: PermissionKey[] = [
   'manage_store_settings',
   'manage_expenses',
   'view_expenses',
+  'manage_receivables',
+  'manage_payables',
 ];
 
 // === Interfaces ===
@@ -67,6 +71,9 @@ export interface Product {
   description?: string; // deskripsi/catatan produk (opsional, multi-line)
   photo?: string; // base64 or blob URL
   barcode?: string;
+  rack?: string;       // Feature 7: lokasi rak
+  shelf?: string;      // Feature 7: lokasi shelf
+  warehouse?: string;  // Feature 7: area gudang
   createdAt: Date;
   updatedAt: Date;
   isDeleted: number; // 0 = active, 1 = deleted
@@ -93,6 +100,7 @@ export interface Customer {
   email: string;
   address: string;
   notes: string;
+  customerType?: 'walk-in' | 'retail' | 'reseller' | 'wholesale';
   createdAt: Date;
   isDeleted: number; // 0 = active, 1 = deleted
   deletedAt: Date | null;
@@ -150,11 +158,9 @@ export interface Transaction {
   profit: number;
   date: Date;
   receiptNumber: string;
-  status: 'open' | 'completed';
-  orderNumber?: string;
+  status: 'completed' | 'open';
   customerId?: number; // relasi ke master pelanggan (opsional)
   customerName?: string; // snapshot nama saat transaksi (tahan terhadap edit/hapus master)
-  tableNumber?: string;
   remarks?: string;
   openedAt?: Date;
   closedAt?: Date;
@@ -228,6 +234,87 @@ export interface StoreSettings {
   lastCloudBackupAt?: Date | null; // last successful upload to cloud
 }
 
+// === New Interfaces for Wholesale/Grocery POS Upgrade ===
+
+export interface ProductUnit {
+  id?: number;
+  productId: number;
+  unitName: string;       // e.g. "dus", "renceng", "pack", "karton"
+  conversionQty: number;  // how many base units (e.g. 1 dus = 48 pcs)
+  price: number;          // selling price for this unit
+  isBase: number;         // 1 = base unit (the product.unit), 0 = alternative
+  createdAt: Date;
+}
+
+export interface PriceTier {
+  id?: number;
+  productId: number;
+  tierName: string;       // 'retail' | 'reseller' | 'wholesale'
+  minQty: number;         // minimum quantity for this tier
+  price: number;
+  createdAt: Date;
+}
+
+export interface StockBatch {
+  id?: number;
+  productId: number;
+  batchCode: string;      // e.g. "BATCH-001" or supplier invoice ref
+  quantity: number;       // current remaining stock in this batch
+  buyPrice: number;       // purchase price per base unit for this batch
+  expiryDate: Date | null;
+  dateIn: Date;           // when this batch was added
+  dateOut: Date | null;   // when this batch was fully consumed
+  createdBy?: number;
+}
+
+export interface Receivable {
+  id?: number;
+  transactionId: number;
+  customerId: number;
+  customerName: string;   // snapshot
+  totalAmount: number;    // total tagihan
+  remainingAmount: number; // sisa yang belum dibayar
+  dueDate: Date;
+  status: 'active' | 'paid' | 'overdue';
+  notes?: string;
+  createdAt: Date;
+  createdBy?: number;
+}
+
+export interface ReceivablePayment {
+  id?: number;
+  receivableId: number;
+  amount: number;
+  paymentMethodId: number;
+  paymentDate: Date;
+  notes?: string;
+  createdBy?: number;
+}
+
+export interface Payable {
+  id?: number;
+  supplierId: number;
+  supplierName: string;   // snapshot
+  invoiceRef: string;     // nomor invoice dari supplier
+  totalAmount: number;
+  remainingAmount: number;
+  dueDate: Date;
+  status: 'active' | 'paid' | 'overdue';
+  notes?: string;
+  createdAt: Date;
+  createdBy?: number;
+}
+
+export interface PayablePayment {
+  id?: number;
+  payableId: number;
+  amount: number;
+  paymentMethodId: number;
+  paymentDate: Date;
+  notes?: string;
+  createdBy?: number;
+}
+
 // === Database ===
 
 class PosDatabase extends Dexie {
@@ -246,6 +333,13 @@ class PosDatabase extends Dexie {
   units!: Table<Unit>;
   expenseCategories!: Table<ExpenseCategory>;
   expenses!: Table<Expense>;
+  productUnits!: Table<ProductUnit>;
+  priceTiers!: Table<PriceTier>;
+  stockBatches!: Table<StockBatch>;
+  receivables!: Table<Receivable>;
+  receivablePayments!: Table<ReceivablePayment>;
+  payables!: Table<Payable>;
+  payablePayments!: Table<PayablePayment>;
 
   constructor() {
     super('kasirgratisan-db');
@@ -571,6 +665,34 @@ class PosDatabase extends Dexie {
       users:             '++id, &username, role, isActive',
       expenseCategories: '++id, name, isDeleted',
       expenses:          '++id, date, categoryId, paymentMethodId, createdBy, isDeleted',
+    });
+
+    // Version 11 — Wholesale/Grocery POS Upgrade
+    // New tables: productUnits, priceTiers, stockBatches, receivables, receivablePayments, payables, payablePayments
+    // Also adds rack/shelf/warehouse fields to products (stored in description or new fields)
+    this.version(11).stores({
+      categories:        '++id, name, isDeleted',
+      products:          '++id, name, &sku, categoryId, barcode, isDeleted, createdBy, updatedBy',
+      suppliers:         '++id, name, isDeleted',
+      customers:         '++id, name, isDeleted',
+      stockIns:          '++id, productId, supplierId, date, createdBy',
+      stockOuts:         '++id, productId, date, createdBy',
+      hppHistory:        '++id, productId, date',
+      paymentMethods:    '++id, name, category',
+      transactions:      '++id, date, &receiptNumber, paymentMethodId, status, orderNumber, createdBy',
+      transactionItems:  '++id, transactionId, productId',
+      storeSettings:     '++id',
+      units:             '++id, &name, isDeleted',
+      users:             '++id, &username, role, isActive',
+      expenseCategories: '++id, name, isDeleted',
+      expenses:          '++id, date, categoryId, paymentMethodId, createdBy, isDeleted',
+      productUnits:      '++id, productId, unitName, isBase',
+      priceTiers:        '++id, productId, tierName',
+      stockBatches:      '++id, productId, batchCode, expiryDate, dateIn',
+      receivables:       '++id, customerId, status, dueDate',
+      receivablePayments:'++id, receivableId, paymentDate',
+      payables:          '++id, supplierId, status, dueDate',
+      payablePayments:   '++id, payableId, paymentDate',
     });
   }
 }

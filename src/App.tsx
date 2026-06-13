@@ -5,14 +5,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import { useEffect } from "react";
 import { checkVersion } from "@/lib/version-check";
-import { initAnalytics } from "@/lib/analytics";
 import { Capacitor } from "@capacitor/core";
 import { StatusBar } from "@capacitor/status-bar";
 import { AuthProvider } from "@/hooks/use-auth";
 import { GoogleOAuthProvider } from "@react-oauth/google";
 import { CloudAuthProvider } from "@/hooks/use-cloud-auth";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
-import AnalyticsTracker from "@/components/AnalyticsTracker";
 import AppLayout from "./components/layout/AppLayout";
 import Dashboard from "./pages/Dashboard";
 import Cashier from "./pages/Cashier";
@@ -27,6 +25,8 @@ import TransactionHistory from "./pages/TransactionHistory";
 import StockReport from "./pages/StockReport";
 import UsersPage from "./pages/Users";
 import ExpensesPage from "./pages/Expenses";
+import ReceivablesPage from "./pages/Receivables";
+import PayablesPage from "./pages/Payables";
 import PaymentMethodsSettings from "./pages/settings/PaymentMethodsSettings";
 import ProductCategoriesSettings from "./pages/settings/ProductCategoriesSettings";
 import ExpenseCategoriesSettings from "./pages/settings/ExpenseCategoriesSettings";
@@ -45,7 +45,6 @@ const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID ?? "";
 const App = () => {
   useEffect(() => {
     checkVersion();
-    initAnalytics();
 
     if (Capacitor.isNativePlatform()) {
       StatusBar.setOverlaysWebView({ overlay: false }).catch(err => {
@@ -65,7 +64,6 @@ const App = () => {
             <AuthProvider>
              <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>
               <CloudAuthProvider>
-              <AnalyticsTracker />
               <Routes>
                 <Route element={<AppLayout />}>
                   <Route
@@ -249,6 +247,22 @@ const App = () => {
                     element={
                       <ErrorBoundary>
                         <CloudHistorySettings />
+                      </ErrorBoundary>
+                    }
+                  />
+                  <Route
+                    path="/receivables"
+                    element={
+                      <ErrorBoundary>
+                        <ReceivablesPage />
+                      </ErrorBoundary>
+                    }
+                  />
+                  <Route
+                    path="/payables"
+                    element={
+                      <ErrorBoundary>
+                        <PayablesPage />
                       </ErrorBoundary>
                     }
                   />

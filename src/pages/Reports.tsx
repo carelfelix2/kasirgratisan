@@ -1,7 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '@/lib/db';
 import { useEffect, useState } from 'react';
-import { BarChart3, TrendingUp, ShoppingCart, Package, DollarSign, ArrowDown, ArrowUp, Minus, Wallet, CreditCard, Download } from 'lucide-react';
+import { BarChart3, TrendingUp, ShoppingCart, Package, DollarSign, ArrowDown, ArrowUp, Minus, Wallet, CreditCard, Download, Users, Building2, CalendarDays, Archive, Percent, AlertTriangle } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Switch } from '@/components/ui/switch';
@@ -15,6 +15,7 @@ import LockedPage from '@/components/LockedPage';
 import ExportReportDialog from '@/components/reports/ExportReportDialog';
 import UserTypeModal from '@/components/UserTypeModal';
 import { shouldShowUserTypeSurvey } from '@/lib/user-type';
+import { getExpiringProducts } from '@/lib/wholesale';
 
 export default function Laporan() {
   const { can } = useAuth();
@@ -63,6 +64,16 @@ export default function Laporan() {
 
   const paymentMethods = useLiveQuery(() => db.paymentMethods.toArray());
 
+  // Additional data for upgraded reports
+  const customers = useLiveQuery(() => db.customers.where('isDeleted').equals(0).toArray());
+  const receivables = useLiveQuery(() => db.receivables.toArray());
+  const payables = useLiveQuery(() => db.payables.toArray());
+  const [expiringProducts, setExpiringProducts] = useState<{ product: import('@/lib/db').Product; batch: import('@/lib/db').StockBatch }[]>([]);
+
+  useEffect(() => {
+    getExpiringProducts(30).then(setExpiringProducts);
+  }, []);
+
   if (!can('view_reports')) {
     return <LockedPage title="Laporan" permissionLabel="Lihat Laporan & Profit" />;
   }
@@ -84,6 +95,34 @@ export default function Laporan() {
   const appliedExpenses = includeExpenses ? totalExpenses : 0;
   const netProfit = grossProfit - appliedExpenses;
   const netMarginPercent = netSales > 0 ? (netProfit / netSales * 100) : 0;
+
+  // Sales by customer type
+  const salesByCustomerType: Record<string, { count: number; total: number; profit: number }> = {};
+  transactions?.forEach(t => {
+    const type = t.customerType || 'walk-in';
+    if (!salesByCustomerType[type]) salesByCustomerType[type] = { count: 0, total: 0, profit: 0 };
+    salesByCustomerType[type].count += 1;
+    salesByCustomerType[type].total += t.total;
+    salesByCustomerType[type].profit += t.profit;
+  });
+
+  // Wholesale vs Retail breakdown
+  const wholesaleTx = transactions?.filter(t => t.customerType === 'wholesale' || t.customerType === 'reseller') ?? [];
+  const retailTx = transactions?.filter(t => !t.customerType || t.customerType === 'walk-in' || t.customerType === 'retail') ?? [];
+  const wholesaleSales = wholesaleTx.reduce((s, t) => s + t.total, 0);
+  const retailSales = retailTx.reduce((s, t) => s + t.total, 0);
+  const wholesaleCount = wholesaleTx.length;
+  const retailCount = retailTx.length;
+
+  // Receivables summary
+  const totalReceivables = receivables?.reduce((s, r) => s + r.remainingAmount, 0) ?? 0;
+  const overdueReceivables = receivables?.filter(r => r.status === 'active' && new Date(r.dueDate) < new Date()) ?? [];
+  const totalOverdueReceivables = overdueReceivables.reduce((s, r) => s + r.remainingAmount, 0);
+
+  // Payables summary
+  const totalPayables = payables?.reduce((s, p) => s + p.remainingAmount, 0) ?? 0;
+  const overduePayables = payables?.filter(p => p.status === 'active' && new Date(p.dueDate) < new Date()) ?? [];
+  const totalOverduePayables = overduePayables.reduce((s, p) => s + p.remainingAmount, 0);
 
   const expenseByCategory: Record<string, { name: string; icon: string; color: string; amount: number }> = {};
   expenses?.forEach(e => {
@@ -399,6 +438,190 @@ export default function Laporan() {
           )}
         </CardContent>
       </Card>
+
+      {/* Profit per Product */}
+      <Card className="border-0 shadow-sm">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm flex items-center gap-1.5">
+            <Percent className="w-4 h-4" />
+            Profit per Produk
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {topProducts.length === 0 ? (
+            <p className="text-xs text-muted-foreground py-4 text-center">Belum ada data penjualan</p>
+          ) : (
+            <div className="space-y-2">
+              {[...topProducts].sort((a, b) => b.profit - a.profit).slice(0, 10).map((p, i) => {
+                const margin = p.revenue > 0 ? (p.profit / p.revenue) * 100 : 0;
+                return (
+                  <div key={p.name} className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span className="w-5 h-5 rounded-full bg-success/10 text-success text-[10px] font-bold flex items-center justify-center shrink-0">{i + 1}</span>
+                      <span className="text-sm truncate">{p.name}</span>
+                    </div>
+                    <div className="text-right shrink-0 ml-2">
+                      <p className="text-xs font-bold text-success">{rp(p.profit)}</p>
+                      <p className="text-[10px] text-muted-foreground">{margin.toFixed(1)}% margin</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Sales by Customer Type */}
+      {Object.keys(salesByCustomerType).length > 0 && (
+        <Card className="border-0 shadow-sm">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm flex items-center gap-1.5">
+              <Users className="w-4 h-4" />
+              Penjualan per Tipe Pelanggan
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="space-y-2">
+              {Object.entries(salesByCustomerType).map(([type, data]) => (
+                <div key={type} className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-medium capitalize">{type === 'walk-in' ? 'Umum' : type}</p>
+                    <p className="text-[10px] text-muted-foreground">{data.count} transaksi</p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-xs font-bold">{rp(data.total)}</p>
+                    <p className="text-[10px] text-muted-foreground">laba {rp(data.profit)}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Wholesale vs Retail */}
+      {(wholesaleCount > 0 || retailCount > 0) && (
+        <Card className="border-0 shadow-sm">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm flex items-center gap-1.5">
+              <BarChart3 className="w-4 h-4" />
+              Grosir vs Eceran
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div className="w-3 h-3 rounded-full bg-primary" />
+                  <span className="text-sm">Eceran</span>
+                </div>
+                <div className="text-right">
+                  <p className="text-xs font-bold">{rp(retailSales)}</p>
+                  <p className="text-[10px] text-muted-foreground">{retailCount} transaksi</p>
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div className="w-3 h-3 rounded-full bg-accent" />
+                  <span className="text-sm">Grosir/Reseller</span>
+                </div>
+                <div className="text-right">
+                  <p className="text-xs font-bold">{rp(wholesaleSales)}</p>
+                  <p className="text-[10px] text-muted-foreground">{wholesaleCount} transaksi</p>
+                </div>
+              </div>
+              {totalSales > 0 && (
+                <div className="w-full h-2 bg-muted rounded-full overflow-hidden mt-2 flex">
+                  <div className="h-full bg-primary transition-all" style={{ width: `${(retailSales / totalSales) * 100}%` }} />
+                  <div className="h-full bg-accent transition-all" style={{ width: `${(wholesaleSales / totalSales) * 100}%` }} />
+                </div>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Receivables & Payables Summary */}
+      <Card className="border-0 shadow-sm">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm flex items-center gap-1.5">
+            <DollarSign className="w-4 h-4" />
+            Ringkasan Piutang & Hutang
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Users className="w-3.5 h-3.5 text-primary" />
+                <span className="text-sm">Total Piutang</span>
+              </div>
+              <span className="text-sm font-bold">{rp(totalReceivables)}</span>
+            </div>
+            {totalOverdueReceivables > 0 && (
+              <div className="flex items-center justify-between text-destructive">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span className="text-sm">Piutang Overdue</span>
+                </div>
+                <span className="text-sm font-bold">{rp(totalOverdueReceivables)}</span>
+              </div>
+            )}
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Building2 className="w-3.5 h-3.5 text-destructive" />
+                <span className="text-sm">Total Hutang</span>
+              </div>
+              <span className="text-sm font-bold">{rp(totalPayables)}</span>
+            </div>
+            {totalOverduePayables > 0 && (
+              <div className="flex items-center justify-between text-warning">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span className="text-sm">Hutang Overdue</span>
+                </div>
+                <span className="text-sm font-bold">{rp(totalOverduePayables)}</span>
+              </div>
+            )}
+            <div className="flex items-center justify-between border-t pt-2">
+              <span className="text-sm font-medium">Net Position</span>
+              <span className={`text-sm font-bold ${(totalReceivables - totalPayables) >= 0 ? 'text-success' : 'text-destructive'}`}>
+                {rp(totalReceivables - totalPayables)}
+              </span>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Expiring Products */}
+      {expiringProducts.length > 0 && (
+        <Card className="border-0 shadow-sm">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm flex items-center gap-1.5">
+              <CalendarDays className="w-4 h-4 text-warning" />
+              Produk Akan Kadaluarsa (30 hari)
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="space-y-2">
+              {expiringProducts.slice(0, 10).map(({ product, batch }) => (
+                <div key={`${product.id}-${batch.id}`} className="flex items-center justify-between">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm truncate">{product.name}</p>
+                    <p className="text-[10px] text-muted-foreground">
+                      Batch: {batch.batchCode} | {batch.expiryDate ? format(new Date(batch.expiryDate), 'dd MMM yyyy') : 'Tidak ada'}
+                    </p>
+                  </div>
+                  <span className="text-xs font-bold text-warning bg-warning/10 px-2 py-1 rounded-full shrink-0 ml-2">
+                    {batch.quantity} {product.unit}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

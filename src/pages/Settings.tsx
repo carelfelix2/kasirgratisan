@@ -1,7 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '@/lib/db';
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { Settings, Store, CreditCard, Tag, Download, Edit2, Info, Truck, ArrowDownToLine, ArrowUpFromLine, ChevronRight, Receipt, Palette, HardDrive, Package, Camera, X, Ruler, Users as UsersIcon, ShieldCheck, LogOut, Smartphone, CheckCircle2, Globe, Share2, Wallet, Sparkles, LineChart, Cloud } from 'lucide-react';
+import { Settings, Store, CreditCard, Tag, Download, Edit2, Info, Truck, ArrowDownToLine, ArrowUpFromLine, ChevronRight, Receipt, Palette, HardDrive, Package, Camera, X, Ruler, Users as UsersIcon, ShieldCheck, LogOut, Smartphone, CheckCircle2, Globe, Share2, Wallet, Sparkles, Cloud, DollarSign, Building2 } from 'lucide-react';
 import WhatsNewModal from '@/components/WhatsNewModal';
 import { FEATURES, getUnseenFeatures } from '@/lib/whats-new';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -17,7 +17,6 @@ import { compressImage } from '@/lib/image-utils';
 import { useAuth } from '@/hooks/use-auth';
 import { useCloudAuth } from '@/hooks/use-cloud-auth';
 import { createUser, isValidPin, isValidUsername, saveSession } from '@/lib/auth';
-import { isAnalyticsEnabled, setAnalyticsEnabled } from '@/lib/analytics';
 import { usePWAInstall } from '@/hooks/use-pwa-install';
 import { isNativePlatform, getDefaultBluetoothPrinter, setDefaultBluetoothPrinter, listPairedBluetoothDevices, type BluetoothPrinter } from '@/lib/printer';
 import { Printer } from 'lucide-react';
@@ -55,9 +54,6 @@ export default function Pengaturan() {
   // Logout confirmation
   const [logoutOpen, setLogoutOpen] = useState(false);
 
-  // Analytics opt-out (default: tracking on)
-  const [analyticsOn, setAnalyticsOn] = useState(isAnalyticsEnabled());
-
   // Native Bluetooth printer settings
   const [defaultPrinter, setDefaultPrinter] = useState<BluetoothPrinter | null>(() => getDefaultBluetoothPrinter());
   const [pairedPrinters, setPairedPrinters] = useState<BluetoothPrinter[]>([]);
@@ -88,12 +84,6 @@ export default function Pengaturan() {
     setDefaultBluetoothPrinter(null);
     setDefaultPrinter(null);
     toast.success('Printer default dihapus');
-  };
-
-  const handleToggleAnalytics = (enabled: boolean) => {
-    setAnalyticsOn(enabled);
-    setAnalyticsEnabled(enabled);
-    toast.success(enabled ? 'Analitik diaktifkan' : 'Analitik dinonaktifkan');
   };
 
   // Store edit
@@ -500,6 +490,28 @@ export default function Pengaturan() {
             </Card>
           </Link>
         )}
+        {can('manage_receivables') && (
+          <Link to="/receivables">
+            <Card className="border-0 shadow-sm cursor-pointer hover:shadow-md transition-shadow mb-2">
+              <CardContent className="p-3 flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-info/10 text-info flex items-center justify-center"><DollarSign className="w-4 h-4" /></div>
+                <div className="flex-1"><p className="text-sm font-semibold">Piutang</p><p className="text-[10px] text-muted-foreground">Kelola piutang pelanggan & pembayaran</p></div>
+                <ChevronRight className="w-4 h-4 text-muted-foreground" />
+              </CardContent>
+            </Card>
+          </Link>
+        )}
+        {can('manage_payables') && (
+          <Link to="/payables">
+            <Card className="border-0 shadow-sm cursor-pointer hover:shadow-md transition-shadow mb-2">
+              <CardContent className="p-3 flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-destructive/10 text-destructive flex items-center justify-center"><Building2 className="w-4 h-4" /></div>
+                <div className="flex-1"><p className="text-sm font-semibold">Hutang Supplier</p><p className="text-[10px] text-muted-foreground">Kelola hutang ke supplier & pembayaran</p></div>
+                <ChevronRight className="w-4 h-4 text-muted-foreground" />
+              </CardContent>
+            </Card>
+          </Link>
+        )}
         {can('view_reports') && (
           <Link to="/stock-report">
             <Card className="border-0 shadow-sm cursor-pointer hover:shadow-md transition-shadow">
@@ -645,24 +657,6 @@ export default function Pengaturan() {
       </Card>
       )}
 
-      {/* Privasi & Analitik */}
-      <Card className="border-0 shadow-sm">
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm flex items-center gap-1.5"><LineChart className="w-4 h-4" /> Privasi & Analitik</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="flex items-center justify-between gap-3">
-            <div className="space-y-0.5 pr-3">
-              <Label className="text-sm">Bantu Kami dengan Data Anonim</Label>
-              <p className="text-[11px] text-muted-foreground leading-snug">
-                Mengirim statistik penggunaan anonim (halaman yang dibuka & aksi seperti buat produk/transaksi) untuk membantu pengembangan. Data bisnis seperti nama produk, harga, dan nominal transaksi tidak pernah dikirim.
-              </p>
-            </div>
-            <Switch checked={analyticsOn} onCheckedChange={handleToggleAnalytics} />
-          </div>
-        </CardContent>
-      </Card>
-
       {/* About */}
       <Card className="border-0 shadow-sm">
         <CardContent className="p-4 text-center space-y-2">
@@ -670,46 +664,6 @@ export default function Pengaturan() {
            <p className="text-xs text-muted-foreground">POS Gratis untuk UMKM Indonesia 🇮🇩</p>
            <p className="text-[10px] text-muted-foreground">v{APP_VERSION} • Data tersimpan di perangkat</p>
 
-           {/* Links */}
-           <div className="flex flex-col gap-2 pt-2">
-             <button
-               type="button"
-               onClick={() => setWhatsNewOpen(true)}
-               className="flex items-center justify-center gap-2 w-full h-9 rounded-lg border border-primary/30 bg-primary/5 text-xs font-semibold text-primary hover:bg-primary/10 transition-colors"
-             >
-               <Sparkles className="w-3.5 h-3.5" />
-               Yang Baru di FreeKasir
-               {unseenFeatures.length > 0 && (
-                 <span className="ml-1 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-primary text-primary-foreground text-[10px] font-bold">
-                   {unseenFeatures.length}
-                 </span>
-               )}
-             </button>
-             <a
-               href="https://kasirgratisan.fider.io"
-               target="_blank"
-               rel="noopener noreferrer"
-               className="flex items-center justify-center gap-2 w-full h-9 rounded-lg border border-border bg-muted/50 text-xs font-semibold text-foreground hover:bg-primary/5 hover:border-primary/30 hover:text-primary transition-colors"
-             >
-               💡 Request Fitur
-             </a>
-             <a
-               href="https://traktir.jipraks.com"
-               target="_blank"
-               rel="noopener noreferrer"
-               className="flex items-center justify-center gap-2 w-full h-9 rounded-lg border border-warning/30 bg-warning/5 text-xs font-semibold text-warning hover:bg-warning/10 transition-colors"
-             >
-               ☕ Traktir Kopi untuk Developer
-             </a>
-             <a
-               href="https://t.me/kasirgratisan"
-               target="_blank"
-               rel="noopener noreferrer"
-               className="flex items-center justify-center gap-2 w-full h-9 rounded-lg border border-sky-500/30 bg-sky-500/5 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:bg-sky-500/10 transition-colors"
-             >
-               💬 Gabung Grup Telegram
-             </a>
-           </div>
            {storageUsage && (
              <div className="pt-2 border-t">
                <div className="flex items-center justify-center gap-1.5 text-xs text-muted-foreground mb-1.5">
@@ -952,7 +906,7 @@ export default function Pengaturan() {
           <AlertDialogHeader>
             <AlertDialogTitle>Keluar dari Akun?</AlertDialogTitle>
             <AlertDialogDescription>
-              Anda akan diarahkan ke halaman login. Pastikan tidak ada open bill yang belum disimpan.
+              Anda akan diarahkan ke halaman login. Pastikan tidak ada pending bill yang belum disimpan.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

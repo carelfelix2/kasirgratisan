@@ -1,7 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, isStockManaged } from '@/lib/db';
 import { useState } from 'react';
-import { ArrowDownToLine, Plus, Search, ChevronLeft } from 'lucide-react';
+import { ArrowDownToLine, Plus, Search, ChevronLeft, CalendarDays, Tag } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -28,6 +28,10 @@ export default function StockInPage() {
   const [notes, setNotes] = useState('');
   const [filterSupplier, setFilterSupplier] = useState('all');
 
+  // Batch / Expiry fields
+  const [batchCode, setBatchCode] = useState('');
+  const [expiryDate, setExpiryDate] = useState('');
+
   const stockIns = useLiveQuery(() => db.stockIns.orderBy('date').reverse().toArray());
   const products = useLiveQuery(() => db.products.where('isDeleted').equals(0).toArray());
   const suppliers = useLiveQuery(() => db.suppliers.where('isDeleted').equals(0).toArray());
@@ -45,6 +49,7 @@ export default function StockInPage() {
 
   const openAdd = () => {
     setProductId(''); setSupplierId(''); setQuantity(''); setBuyPrice(''); setNotes('');
+    setBatchCode(''); setExpiryDate('');
     setDialogOpen(true);
   };
 
@@ -71,6 +76,18 @@ export default function StockInPage() {
       createdBy: currentUser?.id,
     });
 
+    // Save stock batch for FEFO tracking (if product is stock-managed)
+    if (isStockManaged(product)) {
+      await db.stockBatches.add({
+        productId: product.id!,
+        batchCode: batchCode.trim() || `BATCH-${Date.now()}`,
+        quantity: qty,
+        buyPrice: price,
+        expiryDate: expiryDate ? new Date(expiryDate) : undefined,
+        dateIn: new Date(),
+      });
+    }
+
     // Calculate new weighted average HPP
     const oldStock = product.stock;
     const oldHpp = product.hpp;
@@ -94,7 +111,8 @@ export default function StockInPage() {
       updatedAt: new Date(),
     });
 
-    toast.success(`Stok ${product.name} bertambah ${qty}. HPP: Rp ${Math.round(newHpp).toLocaleString('id-ID')}`);
+    const batchMsg = batchCode.trim() ? ` (Batch: ${batchCode.trim()})` : '';
+    toast.success(`Stok ${product.name} bertambah ${qty}${batchMsg}. HPP: Rp ${Math.round(newHpp).toLocaleString('id-ID')}`);
     setDialogOpen(false);
   };
 
@@ -199,6 +217,17 @@ export default function StockInPage() {
                 <span className="font-bold">Rp {(Number(quantity) * Number(buyPrice)).toLocaleString('id-ID')}</span>
               </div>
             )}
+            {/* Batch / Expiry tracking */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label className="flex items-center gap-1"><Tag className="w-3 h-3" /> Kode Batch</Label>
+                <Input value={batchCode} onChange={e => setBatchCode(e.target.value)} placeholder="BATCH-001" className="h-11" />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="flex items-center gap-1"><CalendarDays className="w-3 h-3" /> Expiry Date</Label>
+                <Input type="date" value={expiryDate} onChange={e => setExpiryDate(e.target.value)} className="h-11" />
+              </div>
+            </div>
             <div className="space-y-1.5"><Label>Catatan</Label><Input value={notes} onChange={e => setNotes(e.target.value)} placeholder="Opsional" className="h-11" /></div>
             <Button className="w-full h-12 text-base font-semibold" onClick={handleSave}>Simpan Stock In</Button>
           </div>

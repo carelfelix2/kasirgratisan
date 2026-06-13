@@ -234,7 +234,7 @@ export default function TransactionHistory() {
       <div className="flex gap-1.5 mb-4">
         {([
           { value: 'all', label: 'Semua' },
-          { value: 'open', label: 'Open Bill' },
+          { value: 'open', label: 'Pending' },
           { value: 'completed', label: 'Lunas' },
         ] as const).map(tab => (
           <button
@@ -328,7 +328,7 @@ export default function TransactionHistory() {
                           <div className="flex items-center gap-1.5">
                             <p className="text-xs font-mono text-muted-foreground truncate">{tx.receiptNumber}</p>
                             {tx.status === 'open' ? (
-                              <Badge variant="secondary" className="text-[9px] h-4 px-1.5 bg-warning/20 text-warning border-warning/30">Open</Badge>
+                              <Badge variant="secondary" className="text-[9px] h-4 px-1.5 bg-warning/20 text-warning border-warning/30">Pending</Badge>
                             ) : (
                               <Badge variant="secondary" className="text-[9px] h-4 px-1.5 bg-success/20 text-success border-success/30">Lunas</Badge>
                             )}
@@ -343,8 +343,7 @@ export default function TransactionHistory() {
                               {cashierName(tx.createdBy)}
                             </span>
                           )}
-                          {tx.customerName && <span>👤 {tx.customerName}</span>}
-                          {tx.tableNumber && <span>Meja {tx.tableNumber}</span>}
+                          <span>👤 {tx.customerName || 'Walk-in Customer'}</span>
                           {tx.remarks && <span>📝 {tx.remarks}</span>}
                         </div>
                         <p className="text-[10px] text-muted-foreground truncate">
@@ -373,7 +372,7 @@ export default function TransactionHistory() {
                 <div className="flex justify-between text-xs">
                   <span className="text-muted-foreground">Status</span>
                   <span className={cn('font-semibold', selectedTx.status === 'open' ? 'text-warning' : 'text-success')}>
-                    {selectedTx.status === 'open' ? 'Open Bill' : 'Lunas'}
+                    {selectedTx.status === 'open' ? 'Pending' : 'Lunas'}
                   </span>
                 </div>
                 <div className="flex justify-between text-xs">
@@ -397,18 +396,10 @@ export default function TransactionHistory() {
                      </span>
                    </div>
                  )}
-                 {selectedTx.customerName && (
-                   <div className="flex justify-between text-xs">
-                     <span className="text-muted-foreground">Pelanggan</span>
-                     <span>👤 {selectedTx.customerName}</span>
-                   </div>
-                 )}
-                 {selectedTx.tableNumber && (
-                   <div className="flex justify-between text-xs">
-                     <span className="text-muted-foreground">Meja</span>
-                     <span>{selectedTx.tableNumber}</span>
-                   </div>
-                 )}
+                 <div className="flex justify-between text-xs">
+                   <span className="text-muted-foreground">Pelanggan</span>
+                   <span>👤 {selectedTx.customerName || 'Walk-in Customer'}</span>
+                 </div>
                   {selectedTx.remarks && (
                     <div className="flex justify-between text-xs">
                       <span className="text-muted-foreground">Catatan</span>
@@ -467,7 +458,7 @@ export default function TransactionHistory() {
                     </div>
                   </>
                 ) : (
-                  <p className="text-xs text-warning italic">Bill belum dibayar</p>
+                  <p className="text-xs text-warning italic">Belum dibayar</p>
                 )}
               </div>
 
